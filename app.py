@@ -1,286 +1,308 @@
+"""FastAPI + Pyrogram Telegram bot powered by yt-dlp with custom cookies."""
+
 import asyncio
+
 try:
     asyncio.get_running_loop()
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
+
+import contextlib
+import math
 import os
 import re
-import uuid
-import httpx
+import shutil
+import tempfile
 import time
-import math
+import uuid
+from typing import Optional
+
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from pyrogram import Client, filters
-from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from pyrogram.errors import FloodWait
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from downloader import download_media, extract_video_id, get_cookie_source_label
 
 load_dotenv()
 
 API_ID = os.environ.get("API_ID")
 API_HASH = os.environ.get("API_HASH")
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
+MAX_TELEGRAM_UPLOAD_BYTES = 2000 * 1024 * 1024
 
 app = FastAPI()
-bot = None
+bot: Optional[Client] = None
+bot_start_task: Optional[asyncio.Task] = None
+download_semaphore = asyncio.Semaphore(2)
 
 
-def get_video_metadata(filepath):
-    try:
-        import subprocess, json
-        cmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", filepath]
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        data = json.loads(result.stdout)
-        
-        duration = int(float(data['format']['duration']))
-        width = 0
-        height = 0
-        for stream in data.get('streams', []):
-            if stream['codec_type'] == 'video':
-                width = int(stream['width'])
-                height = int(stream['height'])
-                break
-        return duration, width, height
-    except Exception:
-        return 0, 0, 0
+def generate_progress_bar(percentage: float) -> str:
+    """Render a compact 10-segment ASCII progress bar."""
+    clamped = max(0.0, min(100.0, percentage))
+    filled = int(math.floor(clamped / 10))
+    bar = "█" * filled + "▒" * (10 - filled)
+    return f"[{bar}] {clamped:.1f}%"
 
-def extract_video_id(url: str):
-    match = re.search(r"(?:v=|\/)([0-9A-Za-z_-]{11}).*", url)
-    return match.group(1) if match else None
 
-def generate_progress_bar(percentage):
-    filled_length = int(math.floor(percentage / 10))
-    bar = '█' * filled_length + '▒' * (10 - filled_length)
-    return f"[{bar}] {percentage:.1f}%"
-
-def format_bytes(size):
-    power = 2**10
+def format_bytes(size: float) -> str:
+    """Format byte counts into human-readable units."""
+    power = 1024.0
     n = 0
-    power_labels = {0: '', 1: 'K', 2: 'M', 3: 'G', 4: 'T'}
-    while size > power:
-        size /= power
+    units = {0: "", 1: "K", 2: "M", 3: "G", 4: "T"}
+    value = float(size)
+    while value >= power and n < 4:
+        value /= power
         n += 1
-    return f"{size:.2f} {power_labels[n]}B"
+    return f"{value:.2f} {units[n]}B"
+
+
+def _build_quality_keyboard(video_id: str) -> InlineKeyboardMarkup:
+    """Build inline quality selection keyboard using '|' delimiter."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🎥 1080p", callback_data=f"dl|{video_id}|1080"),
+            InlineKeyboardButton("🎥 720p", callback_data=f"dl|{video_id}|720"),
+        ],
+        [
+            InlineKeyboardButton("🎥 480p", callback_data=f"dl|{video_id}|480"),
+            InlineKeyboardButton("🎥 360p", callback_data=f"dl|{video_id}|360"),
+        ],
+        [
+            InlineKeyboardButton("🎥 240p", callback_data=f"dl|{video_id}|240"),
+            InlineKeyboardButton("🎵 MP3 Audio", callback_data=f"dl|{video_id}|mp3"),
+        ],
+    ])
+
+
+async def execute_download(
+    client: Client,
+    chat_id: int,
+    url: str,
+    video_id: Optional[str],
+    quality: str,
+    status_msg: Message,
+) -> None:
+    """Download media via yt-dlp in a worker thread and upload it to Telegram."""
+    work_dir = os.path.join(tempfile.gettempdir(), f"yt_{uuid.uuid4().hex}")
+    loop = asyncio.get_running_loop()
+
+    async def safe_edit(text: str) -> None:
+        try:
+            await status_msg.edit_text(text)
+        except Exception:
+            pass
+
+    def progress_cb(stage: str, downloaded: int, total: int) -> None:
+        if stage == "processing":
+            label = "🔧 **Processing / merging media...**"
+        elif total > 0:
+            pct = (downloaded / total) * 100.0
+            label = (
+                f"📥 **Downloading ({quality})...**\n"
+                f"{generate_progress_bar(pct)}\n"
+                f"{format_bytes(downloaded)} / {format_bytes(total)}"
+            )
+        else:
+            label = f"📥 **Downloading ({quality})...**\nDownloaded: {format_bytes(downloaded)}"
+        asyncio.run_coroutine_threadsafe(safe_edit(label), loop)
+
+    try:
+        async with download_semaphore:
+            await safe_edit(f"⏳ **Starting yt-dlp download ({quality})...**")
+            result = await asyncio.to_thread(download_media, url, video_id, quality, work_dir, progress_cb)
+
+            file_size = os.path.getsize(result.filepath)
+            if file_size > MAX_TELEGRAM_UPLOAD_BYTES:
+                await safe_edit(
+                    f"❌ File is `{format_bytes(file_size)}`, which exceeds Telegram's 2 GB limit. "
+                    "Please pick a lower quality."
+                )
+                return
+
+            last_upload_time = [time.time()]
+
+            async def upload_progress(current: int, total: int) -> None:
+                now = time.time()
+                if now - last_upload_time[0] < 2.5:
+                    return
+                pct = (current / total) * 100.0 if total > 0 else 0.0
+                text = (
+                    f"📤 **Uploading ({quality}) to Telegram...**\n"
+                    f"{result.title}\n"
+                    f"{generate_progress_bar(pct)}\n"
+                    f"{format_bytes(current)} / {format_bytes(total)}"
+                )
+                last_upload_time[0] = now
+                await safe_edit(text)
+
+            await safe_edit(f"📤 **Uploading ({quality}) to Telegram...**\n{result.title}")
+
+            if result.is_audio:
+                audio_kwargs: dict = {
+                    "chat_id": chat_id,
+                    "audio": result.filepath,
+                    "title": result.title,
+                    "caption": f"🎵 **{result.title}**\n\n🔗 {url}",
+                    "progress": upload_progress,
+                }
+                if result.duration > 0:
+                    audio_kwargs["duration"] = result.duration
+                if result.thumb_path and os.path.exists(result.thumb_path):
+                    audio_kwargs["thumb"] = result.thumb_path
+                await client.send_audio(**audio_kwargs)
+            else:
+                video_kwargs: dict = {
+                    "chat_id": chat_id,
+                    "video": result.filepath,
+                    "caption": f"🎬 **{result.title}**\n\n🔗 {url}",
+                    "supports_streaming": True,
+                    "progress": upload_progress,
+                }
+                if result.duration > 0:
+                    video_kwargs["duration"] = result.duration
+                if result.width > 0:
+                    video_kwargs["width"] = result.width
+                if result.height > 0:
+                    video_kwargs["height"] = result.height
+                if result.thumb_path and os.path.exists(result.thumb_path):
+                    video_kwargs["thumb"] = result.thumb_path
+                await client.send_video(**video_kwargs)
+
+            with contextlib.suppress(Exception):
+                await status_msg.delete()
+
+    except Exception as exc:
+        err_text = str(exc)
+        if len(err_text) > 800:
+            err_text = err_text[:800] + "..."
+        await safe_edit(f"❌ **Download / Upload failed:**\n`{err_text}`")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _create_bot_client() -> Client:
+    """Create and configure the Pyrogram Client with all message and callback handlers."""
+    client = Client(
+        "my_bot",
+        api_id=int(API_ID),
+        api_hash=API_HASH,
+        bot_token=BOT_TOKEN,
+        in_memory=True,
+    )
+
+    @client.on_message(filters.command("start"))
+    async def start_cmd(cli: Client, message: Message) -> None:
+        cookie_state = get_cookie_source_label()
+        await message.reply_text(
+            "👋 **YouTube Downloader Bot (yt-dlp)**\n\n"
+            "Send any YouTube link and choose a quality!\n"
+            "You can also pass quality directly: `https://youtu.be/... -q 720p` or `-q mp3`\n"
+            f"🍪 Cookies: `{cookie_state}`"
+        )
+
+    @client.on_message(filters.text & filters.regex(r"(youtube\.com|youtu\.be)"))
+    async def process_video(cli: Client, message: Message) -> None:
+        text = (message.text or "").strip()
+        quality_match = re.search(r"-q\s*(1080|720|480|360|240|mp3)p?", text, re.IGNORECASE)
+        quality = quality_match.group(1).lower() if quality_match else None
+        clean_url = re.sub(r"-q\s*(1080|720|480|360|240|mp3)p?", "", text, flags=re.IGNORECASE).strip()
+
+        video_id = extract_video_id(clean_url)
+        if not video_id:
+            await message.reply_text("❌ Could not extract a YouTube video ID from that link.")
+            return
+
+        if quality:
+            status_msg = await message.reply_text(f"⏳ Preparing `{quality}` download...")
+            await execute_download(cli, message.chat.id, clean_url, video_id, quality, status_msg)
+        else:
+            await message.reply_text(
+                "🎬 **Choose Download Quality:**",
+                reply_markup=_build_quality_keyboard(video_id),
+            )
+
+    @client.on_callback_query(filters.regex(r"^dl\|"))
+    async def on_quality_selected(cli: Client, callback_query: CallbackQuery) -> None:
+        parts = (callback_query.data or "").split("|", 2)
+        if len(parts) != 3:
+            await callback_query.answer("Invalid selection.", show_alert=True)
+            return
+
+        _, video_id, quality = parts
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        await callback_query.answer(f"Starting {quality}...")
+        status_msg = await callback_query.message.edit_text(f"⏳ Preparing `{quality}` download...")
+        await execute_download(cli, callback_query.message.chat.id, url, video_id, quality, status_msg)
+
+    return client
+
+
+async def _start_bot_with_retry() -> None:
+    """Start Pyrogram in the background with FloodWait and transient error backoff."""
+    global bot
+    if not (API_ID and API_HASH and BOT_TOKEN):
+        print("WARNING: Telegram credentials not set. Bot will not start.")
+        return
+
+    delay = 5
+    while True:
+        try:
+            if bot is None:
+                bot = _create_bot_client()
+            if not bot.is_connected:
+                await bot.start()
+                print(f"Telegram bot started successfully! (cookies={get_cookie_source_label()})")
+            return
+        except FloodWait as fw:
+            wait_seconds = int(getattr(fw, "value", 15)) + 1
+            print(f"Telegram FloodWait during startup: sleeping {wait_seconds}s before retry...")
+            bot = None
+            await asyncio.sleep(wait_seconds)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"Error starting Telegram bot: {exc}. Retrying in {delay}s...")
+            bot = None
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+
+
+def _schedule_bot_start() -> None:
+    """Ensure a single background startup task is active."""
+    global bot_start_task
+    if bot_start_task is None or bot_start_task.done():
+        bot_start_task = asyncio.create_task(_start_bot_with_retry())
+
 
 @app.on_event("startup")
-async def on_startup():
-    global bot
-    if API_ID and API_HASH and BOT_TOKEN:
-        bot = Client("my_bot", api_id=int(API_ID), api_hash=API_HASH, bot_token=BOT_TOKEN, in_memory=True)
-        
-        async def execute_download(client, chat_id, url, video_id, quality, status_msg):
-            savenow_api_key = "dfcb6d76f2f6a9894gjkege8a4ab232222"
-            start_url = f"https://p.savenow.to/ajax/download.php?copyright=0&allow_extended_duration=1&format={quality}&url={url}&api={savenow_api_key}"
-            
-            async with httpx.AsyncClient(timeout=60.0) as http:
-                try:
-                    start_resp = await http.get(start_url)
-                    start_data = start_resp.json()
-                except Exception as e:
-                    return await status_msg.edit_text(f"Error starting download: {e}")
-                
-                if not start_data.get("success") or not start_data.get("progress_url"):
-                    return await status_msg.edit_text(f"Could not initialize download. Response:{start_data}")
-                    
-                progress_url = start_data["progress_url"]
-                
-                await status_msg.edit_text("Processing video on server... (0%)")
-                dl_url = None
-                
-                # Sanitize filename
-                raw_title = start_data.get("info", {}).get("title", "video")
-                clean_title = "".join(c for c in raw_title if c.isalnum() or c in " ._-").strip()
-                filename = f"{clean_title}.mp4"
-                video_title = filename
-                
-                last_update = time.time()
-                while True:
-                    try:
-                        prog_resp = await http.get(progress_url)
-                        prog_data = prog_resp.json()
-                        prog_value = int(prog_data.get("progress", 0)) / 10.0
-                        
-                        if time.time() - last_update >= 2.0:
-                            prog_bar = generate_progress_bar(prog_value)
-                            text = f"🔄 **Processing on server...**{prog_bar}{prog_data.get('text', '')}"
-                            try:
-                                await status_msg.edit_text(text)
-                            except Exception:
-                                pass
-                            last_update = time.time()
-                        
-                        if str(prog_data.get("success")) == "1" or prog_value >= 100:
-                            dl_url = prog_data.get("download_url")
-                            break
-                        
-                        import asyncio
-                        await asyncio.sleep(2)
-                    except Exception as e:
-                        return await status_msg.edit_text(f"Error polling progress: {e}")
-                
-                if not dl_url:
-                     return await status_msg.edit_text("Download link not found after processing.")
+async def on_startup() -> None:
+    _schedule_bot_start()
 
-                await status_msg.edit_text(f"📥 Downloading to bot server... ({filename})")
-                import uuid
-                local_path = f"{uuid.uuid4()}_video.mp4"
-                
-                try:
-                    async with httpx.AsyncClient(timeout=None) as dl_http:
-                        async with dl_http.stream('GET', dl_url) as resp:
-                            resp.raise_for_status()
-                            total_size = int(resp.headers.get('content-length', 0))
-                            downloaded_size = 0
-                            last_update_time = time.time()
-                            
-                            with open(local_path, 'wb') as f:
-                                async for chunk in resp.aiter_bytes():
-                                    f.write(chunk)
-                                    downloaded_size += len(chunk)
-                                    
-                                    now = time.time()
-                                    if now - last_update_time >= 2.0:
-                                        if total_size > 0:
-                                            percentage = (downloaded_size / total_size) * 100
-                                            prog_bar = generate_progress_bar(percentage)
-                                            text = f"📥 **Downloading {quality}p to bot server...**{prog_bar}{format_bytes(downloaded_size)} / {format_bytes(total_size)}"
-                                        else:
-                                            text = f"📥 **Downloading {quality}p to bot server...**Downloaded: {format_bytes(downloaded_size)}"
-                                        try:
-                                            await status_msg.edit_text(text)
-                                        except Exception:
-                                            pass
-                                        last_update_time = now
-                except Exception as e:
-                    return await status_msg.edit_text(f"Error downloading video: {e}")
-
-                # Fix video metadata using FFmpeg so it can be forwarded/seeked
-                await status_msg.edit_text(f"🔧 Fixing video metadata for {quality}p...")
-                fixed_path = f"{uuid.uuid4()}_fixed.mp4"
-                try:
-                    import subprocess
-                    subprocess.run(["ffmpeg", "-y", "-i", local_path, "-c", "copy", "-movflags", "+faststart", fixed_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    import os
-                    os.remove(local_path)
-                    local_path = fixed_path
-                except Exception as e:
-                    print("FFmpeg fix failed:", e)
-                    # Continue with original if it fails
-                await status_msg.edit_text("Fetching video thumbnail...")
-                thumb_path = f"{uuid.uuid4()}_thumb.jpg"
-                video_title = filename
-                
-                try:
-                    thumb_url = f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg"
-                    async with httpx.AsyncClient() as meta_http:
-                        thumb_resp = await meta_http.get(thumb_url)
-                        if thumb_resp.status_code == 200:
-                            with open(thumb_path, 'wb') as tf:
-                                tf.write(thumb_resp.content)
-                        else:
-                            thumb_url_hq = f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg"
-                            thumb_resp = await meta_http.get(thumb_url_hq)
-                            if thumb_resp.status_code == 200:
-                                with open(thumb_path, 'wb') as tf:
-                                    tf.write(thumb_resp.content)
-                except Exception as e:
-                    print("Could not get thumbnail:", e)
-                    pass
-
-                # Step 4: Upload to Telegram
-                last_upload_time = [time.time()]
-                async def progress(current, total):
-                    now = time.time()
-                    if now - last_upload_time[0] >= 2.0:
-                        percentage = (current / total) * 100 if total > 0 else 0
-                        prog_bar = generate_progress_bar(percentage)
-                        text = f"📤 **Uploading {quality}p to Telegram...**{video_title}{prog_bar}{format_bytes(current)} / {format_bytes(total)}"
-                        try:
-                            await status_msg.edit_text(text)
-                        except Exception:
-                            pass
-                        last_upload_time[0] = now
-
-                await status_msg.edit_text(f"📤 **Uploading {quality}p to Telegram...**Starting upload...")
-                try:
-                    duration, width, height = get_video_metadata(local_path)
-                    kwargs = {
-                        "chat_id": chat_id,
-                        "video": local_path,
-                        "caption": video_title,
-                        "supports_streaming": True,
-                        "progress": progress
-                    }
-                    if duration > 0:
-                        kwargs["duration"] = duration
-                    if width > 0:
-                        kwargs["width"] = width
-                    if height > 0:
-                        kwargs["height"] = height
-                        
-                    if os.path.exists(thumb_path):
-                        kwargs["thumb"] = thumb_path
-                        
-                    await client.send_video(**kwargs)
-                    await status_msg.delete()
-                except Exception as e:
-                    await status_msg.edit_text(f"Error uploading to Telegram: {e}")
-                finally:
-                    if os.path.exists(local_path):
-                        os.remove(local_path)
-                    if os.path.exists(thumb_path):
-                        os.remove(thumb_path)
-
-        @bot.on_message(filters.command("start"))
-        async def start_cmd(client, message):
-            await message.reply_text("Send me a YouTube link and I'll download it for you!You can also specify quality directly: `https://youtu.be/... -q 720p`")
-
-        @bot.on_message(filters.text & filters.regex(r"(youtube\.com|youtu\.be)"))
-        async def process_video(client, message: Message):
-            text = message.text.strip()
-            
-            quality_match = re.search(r"-q\s*(1080|720|480|360|240)p?", text, re.IGNORECASE)
-            quality = quality_match.group(1) if quality_match else None
-            
-            url = re.sub(r"-q\s*(1080|720|480|360|240)p?", "", text, flags=re.IGNORECASE).strip()
-            
-            video_id = extract_video_id(url)
-            if not video_id:
-                return await message.reply_text("Could not extract Video ID.")
-                
-            if quality:
-                status_msg = await message.reply_text(f"Preparing {quality}p download...")
-                await execute_download(client, message.chat.id, url, video_id, quality, status_msg)
-            else:
-                keyboard = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("1080p", callback_data=f"dl_{video_id}_1080")],
-                    [InlineKeyboardButton("720p", callback_data=f"dl_{video_id}_720")],
-                    [InlineKeyboardButton("480p", callback_data=f"dl_{video_id}_480")],
-                    [InlineKeyboardButton("360p", callback_data=f"dl_{video_id}_360")],
-                    [InlineKeyboardButton("240p", callback_data=f"dl_{video_id}_240")]
-                ])
-                await message.reply_text("Please choose video quality:", reply_markup=keyboard)
-
-        @bot.on_callback_query(filters.regex(r"^dl_"))
-        async def on_quality_selected(client, callback_query: CallbackQuery):
-            data = callback_query.data
-            _, video_id, quality = data.split("_")
-            url = f"https://youtu.be/{video_id}"
-            
-            await callback_query.answer()
-            status_msg = await callback_query.message.edit_text(f"Preparing {quality}p download...")
-            await execute_download(client, callback_query.message.chat.id, url, video_id, quality, status_msg)
-        
-        await bot.start()
-        print("Telegram bot started successfully!")
-    else:
-        print("WARNING: Telegram credentials not set. Bot will not start.")
 
 @app.on_event("shutdown")
-async def on_shutdown():
-    global bot
-    if bot:
-        await bot.stop()
+async def on_shutdown() -> None:
+    global bot, bot_start_task
+    if bot_start_task and not bot_start_task.done():
+        bot_start_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await bot_start_task
+    if bot and bot.is_connected:
+        with contextlib.suppress(Exception):
+            await bot.stop()
+
 
 @app.get("/")
-def ping():
-    return {"status": "awake", "bot_configured": bot is not None}
+async def ping() -> dict:
+    """Health and wake-up check endpoint for Blitz."""
+    configured = bool(API_ID and API_HASH and BOT_TOKEN)
+    connected = bool(bot and bot.is_connected)
+    if configured and not connected:
+        _schedule_bot_start()
+    return {
+        "status": "awake",
+        "bot_configured": configured,
+        "bot_connected": connected,
+        "cookies": get_cookie_source_label(),
+    }
