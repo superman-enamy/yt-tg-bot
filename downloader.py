@@ -1,4 +1,4 @@
-"""yt-dlp media downloader, cookie loader, thumbnail, and FFmpeg helpers."""
+"""yt-dlp media downloader, format inspector, cookie loader, thumbnail, and FFmpeg helpers."""
 
 from __future__ import annotations
 
@@ -19,6 +19,35 @@ import yt_dlp
 
 DEFAULT_LOCAL_COOKIE_PATH = "/storage/emulated/0/Download/cookie.txt"
 
+RES_LABELS = {
+    4320: "4320p 8K",
+    2160: "2160p 4K",
+    1440: "1440p 2K",
+}
+
+
+@dataclass
+class FormatOption:
+    """Represents one downloadable format+quality button option."""
+
+    resolution: int
+    label: str
+    ext: str
+    mode: str
+    format_id: str
+    estimated_bytes: int
+
+
+@dataclass
+class VideoFormatsInfo:
+    """Metadata and available format options extracted for a video URL."""
+
+    video_id: str
+    title: str
+    duration: int
+    options: list[FormatOption]
+    mp3_bytes: int
+
 
 @dataclass
 class DownloadResult:
@@ -37,14 +66,8 @@ def extract_video_id(text: str) -> Optional[str]:
     """Extract an 11-character YouTube video ID from standard, Shorts, Live, or youtu.be URLs."""
     if not text:
         return None
-    patterns = [
-        r"(?:v=|youtu\.be\/|\/(?:shorts|live|embed|v)\/)([0-9A-Za-z_-]{11})",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, text)
-        if match:
-            return match.group(1)
-    return None
+    match = re.search(r"(?:v=|youtu\.be\/|\/(?:shorts|live|embed|v)\/)([0-9A-Za-z_-]{11})", text)
+    return match.group(1) if match else None
 
 
 def _read_cookie_text() -> tuple[str, Optional[str]]:
@@ -125,15 +148,141 @@ def detect_js_runtimes() -> dict:
     return {}
 
 
-def build_format_selector(quality: str) -> str:
-    """Build yt-dlp format selector favoring H.264/AAC MP4 for native Telegram playback."""
-    if quality == "mp3":
-        return "bestaudio/best"
-    return (
-        f"bestvideo[height<=?{quality}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
-        f"bestvideo[height<=?{quality}][ext=mp4]+bestaudio[ext=m4a]/"
-        f"bestvideo[height<=?{quality}]+bestaudio/"
-        f"best[height<=?{quality}]/best"
+def _base_ydl_opts(cookie_path: Optional[str]) -> dict:
+    """Build common yt-dlp options with cookies, JS runtime, and network retries."""
+    opts: dict = {
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "socket_timeout": 30,
+        "retries": 3,
+        "fragment_retries": 3,
+    }
+    js_runtimes = detect_js_runtimes()
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
+    return opts
+
+
+def _estimate_bytes(fmt: dict, duration: float) -> int:
+    """Return known filesize or approximate byte count from tbr and duration."""
+    size = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+    if size:
+        return int(size)
+    tbr = fmt.get("tbr") or 0
+    if duration > 0 and tbr > 0:
+        return int(float(tbr) * 1000.0 / 8.0 * duration)
+    return 0
+
+
+def _resolution_bucket(fmt: dict) -> int:
+    """Determine standard vertical quality bucket (handles landscape, Shorts, and 21:9)."""
+    note = str(fmt.get("format_note") or "")
+    note_match = re.search(r"(\d{3,4})p", note)
+    if note_match:
+        return int(note_match.group(1))
+    w = int(fmt.get("width") or 0)
+    h = int(fmt.get("height") or 0)
+    if w and h:
+        return min(w, h)
+    return h
+
+
+def _candidate_score(fmt: dict, res: int, ext: str) -> tuple:
+    """Rank formats within the same (resolution, ext) bucket."""
+    vcodec = str(fmt.get("vcodec") or "")
+    is_h264 = 1 if (ext == "mp4" and res <= 1080 and vcodec.startswith("avc")) else 0
+    has_size = 1 if (fmt.get("filesize") or fmt.get("filesize_approx")) else 0
+    fps = float(fmt.get("fps") or 0)
+    tbr = float(fmt.get("tbr") or 0)
+    return (is_h264, has_size, fps, tbr)
+
+
+def inspect_video_formats(url: str, work_dir: str) -> VideoFormatsInfo:
+    """Extract all available MP4/WEBM resolutions and MP3 size estimate for a video."""
+    os.makedirs(work_dir, exist_ok=True)
+    cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
+    opts = _base_ydl_opts(cookie_path)
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    duration = int(info.get("duration") or 0)
+    formats = info.get("formats") or []
+
+    audio_only = [
+        f for f in formats
+        if f.get("url") and f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")
+    ]
+    m4a_audios = [f for f in audio_only if f.get("ext") == "m4a"]
+    webm_audios = [f for f in audio_only if f.get("ext") in ("webm", "opus")]
+
+    best_m4a = max(m4a_audios, key=lambda f: float(f.get("abr") or f.get("tbr") or 0), default=None)
+    best_webm_audio = max(webm_audios, key=lambda f: float(f.get("abr") or f.get("tbr") or 0), default=None)
+    best_any_audio = max(audio_only, key=lambda f: float(f.get("abr") or f.get("tbr") or 0), default=None)
+
+    m4a_bytes = _estimate_bytes(best_m4a or best_any_audio or {}, duration)
+    webm_audio_bytes = _estimate_bytes(best_webm_audio or best_any_audio or {}, duration)
+    mp3_bytes = int(192 * 1000 / 8 * duration) if duration > 0 else _estimate_bytes(best_any_audio or {}, duration)
+
+    best_by_key: dict[tuple[int, str], dict] = {}
+    for fmt in formats:
+        ext = str(fmt.get("ext") or "").lower()
+        vcodec = str(fmt.get("vcodec") or "none")
+        if ext not in ("mp4", "webm") or vcodec == "none" or not fmt.get("url"):
+            continue
+        if "storyboard" in str(fmt.get("format_note") or "").lower():
+            continue
+        res = _resolution_bucket(fmt)
+        if res < 144:
+            continue
+        # Only offer webm button if webm audio exists (or stream already has audio) so muxing works cleanly
+        if ext == "webm" and fmt.get("acodec") in (None, "none") and best_webm_audio is None:
+            continue
+
+        key = (res, ext)
+        existing = best_by_key.get(key)
+        if existing is None or _candidate_score(fmt, res, ext) > _candidate_score(existing, res, ext):
+            best_by_key[key] = fmt
+
+    options: list[FormatOption] = []
+    resolutions = sorted({res for res, _ in best_by_key}, reverse=True)
+    for res in resolutions:
+        label = RES_LABELS.get(res, f"{res}p")
+        for ext in ("mp4", "webm"):
+            fmt = best_by_key.get((res, ext))
+            if not fmt:
+                continue
+            has_audio = fmt.get("acodec") not in (None, "none")
+            vid_bytes = _estimate_bytes(fmt, duration)
+            if has_audio:
+                total_bytes = vid_bytes
+                mode = f"{ext}m"
+            else:
+                audio_bytes = m4a_bytes if ext == "mp4" else webm_audio_bytes
+                total_bytes = (vid_bytes + audio_bytes) if vid_bytes > 0 else 0
+                mode = ext
+
+            options.append(
+                FormatOption(
+                    resolution=res,
+                    label=label,
+                    ext=ext,
+                    mode=mode,
+                    format_id=str(fmt["format_id"]),
+                    estimated_bytes=total_bytes,
+                )
+            )
+
+    return VideoFormatsInfo(
+        video_id=str(info.get("id") or extract_video_id(url) or ""),
+        title=str(info.get("title") or "YouTube Video").strip(),
+        duration=duration,
+        options=options,
+        mp3_bytes=mp3_bytes,
     )
 
 
@@ -247,13 +396,15 @@ def _find_downloaded_file(info: dict, work_dir: str, is_audio: bool) -> str:
 def download_media(
     url: str,
     video_id: Optional[str],
-    quality: str,
     work_dir: str,
+    quality: Optional[str] = None,
+    format_id: Optional[str] = None,
+    mode: str = "mp4",
     progress_cb: Optional[Callable[[str, int, int], None]] = None,
 ) -> DownloadResult:
-    """Download video or MP3 audio synchronously via yt-dlp using custom cookies."""
+    """Download an exact format_id+mode or target resolution via yt-dlp using custom cookies."""
     os.makedirs(work_dir, exist_ok=True)
-    is_audio = quality == "mp3"
+    is_audio = mode == "mp3" or quality == "mp3"
     cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
 
     last_report = [0.0]
@@ -271,28 +422,15 @@ def download_media(
         elif status == "finished":
             progress_cb("processing", int(d.get("downloaded_bytes") or 0), int(d.get("total_bytes") or 0))
 
-    ydl_opts: dict = {
+    ydl_opts = _base_ydl_opts(cookie_path)
+    ydl_opts.update({
         "outtmpl": os.path.join(work_dir, "media.%(ext)s"),
-        "format": build_format_selector(quality),
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "socket_timeout": 30,
-        "retries": 3,
-        "fragment_retries": 3,
         "concurrent_fragment_downloads": 4,
         "progress_hooks": [hook],
-    }
-
-    js_runtimes = detect_js_runtimes()
-    if js_runtimes:
-        ydl_opts["js_runtimes"] = js_runtimes
-
-    if cookie_path:
-        ydl_opts["cookiefile"] = cookie_path
+    })
 
     if is_audio:
+        ydl_opts["format"] = "bestaudio/best"
         ydl_opts["postprocessors"] = [
             {
                 "key": "FFmpegExtractAudio",
@@ -300,17 +438,33 @@ def download_media(
                 "preferredquality": "192",
             }
         ]
+    elif format_id and format_id != "best":
+        if mode == "mp4m":
+            ydl_opts["format"] = format_id
+            ydl_opts["merge_output_format"] = "mp4"
+        elif mode == "webmm":
+            ydl_opts["format"] = format_id
+            ydl_opts["merge_output_format"] = "webm"
+        elif mode == "webm":
+            ydl_opts["format"] = f"{format_id}+bestaudio[ext=webm]/{format_id}+bestaudio/{format_id}"
+            ydl_opts["merge_output_format"] = "webm"
+        else:
+            ydl_opts["format"] = f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}"
+            ydl_opts["merge_output_format"] = "mp4"
     else:
+        target_res = int(quality or 1080)
+        ydl_opts["format"] = "bv*+ba/b"
+        ydl_opts["format_sort"] = [f"res:{target_res}", "ext:mp4:m4a", "vcodec:h264"]
         ydl_opts["merge_output_format"] = "mp4"
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
 
     filepath = _find_downloaded_file(info, work_dir, is_audio)
-    if not is_audio:
+    if not is_audio and filepath.lower().endswith(".mp4"):
         filepath = ensure_faststart(filepath)
 
-    raw_title = (info.get("title") or "YouTube Video").strip()
+    raw_title = str(info.get("title") or "YouTube Video").strip()
     duration, width, height = get_video_metadata(filepath)
     if duration <= 0:
         duration = int(info.get("duration") or 0)
