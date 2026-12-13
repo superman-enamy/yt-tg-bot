@@ -8,6 +8,7 @@ except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
 import contextlib
+import glob
 import math
 import os
 import re
@@ -20,7 +21,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from pyrogram import Client, filters
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from downloader import (
@@ -37,6 +38,18 @@ API_ID = os.environ.get("API_ID")
 API_HASH = os.environ.get("API_HASH")
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 MAX_TELEGRAM_UPLOAD_BYTES = 2000 * 1024 * 1024
+
+WORK_ROOT = os.environ.get("WORK_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "work")
+TMP_ROOT = os.path.join(WORK_ROOT, "tmp")
+CACHE_ROOT = os.path.join(WORK_ROOT, ".cache")
+os.makedirs(TMP_ROOT, exist_ok=True)
+os.makedirs(CACHE_ROOT, exist_ok=True)
+os.environ["TMPDIR"] = TMP_ROOT
+os.environ["TEMP"] = TMP_ROOT
+os.environ["TMP"] = TMP_ROOT
+os.environ["XDG_CACHE_HOME"] = CACHE_ROOT
+os.environ["DENO_DIR"] = os.path.join(CACHE_ROOT, "deno")
+tempfile.tempdir = TMP_ROOT
 
 QUALITY_ALIASES = {
     "8k": "4320",
@@ -57,7 +70,14 @@ QUALITY_ALIASES = {
 app = FastAPI()
 bot: Optional[Client] = None
 bot_start_task: Optional[asyncio.Task] = None
-download_semaphore = asyncio.Semaphore(2)
+download_semaphore = asyncio.Semaphore(1)
+
+
+def _make_work_dir(prefix: str) -> str:
+    """Create an isolated per-job directory under disk-backed WORK_ROOT."""
+    path = os.path.join(WORK_ROOT, f"{prefix}_{uuid.uuid4().hex}")
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 def generate_progress_bar(percentage: float) -> str:
@@ -136,6 +156,72 @@ def build_dynamic_keyboard(info: VideoFormatsInfo) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+async def _safe_edit(status_msg: Message, text: str) -> None:
+    """Edit a Telegram status message while tolerating duplicate text and FloodWait."""
+    try:
+        await status_msg.edit_text(text)
+    except MessageNotModified:
+        pass
+    except FloodWait as fw:
+        await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
+    except Exception:
+        pass
+
+
+async def _stream_download_progress(
+    status_msg: Message,
+    dl_state: dict,
+    stop_event: asyncio.Event,
+    label: str,
+) -> None:
+    """Flush latest yt-dlp download stats cleanly every 2.0s without edit races."""
+    last_text = ""
+
+    async def flush_dl() -> None:
+        nonlocal last_text
+        stage = dl_state.get("stage")
+        if not stage:
+            return
+        downloaded = dl_state.get("downloaded", 0)
+        total = dl_state.get("total", 0)
+        speed = dl_state.get("speed", 0.0)
+        eta = dl_state.get("eta", 0)
+
+        if stage == "processing":
+            text = f"🔧 **Processing / merging ({label})...**"
+        elif total > 0:
+            pct = (downloaded / total) * 100.0
+            meta_parts = [f"{format_bytes(downloaded)} / {format_bytes(total)}"]
+            if speed > 0:
+                meta_parts.append(f"{format_bytes(speed)}/s")
+            if eta > 0:
+                meta_parts.append(f"ETA {eta}s")
+            text = (
+                f"📥 **Downloading ({label})...**\n"
+                f"{generate_progress_bar(pct)}\n"
+                + " · ".join(meta_parts)
+            )
+        else:
+            speed_txt = f" · {format_bytes(speed)}/s" if speed > 0 else ""
+            text = (
+                f"📥 **Downloading ({label})...**\n"
+                f"Downloaded: {format_bytes(downloaded)}{speed_txt}"
+            )
+
+        if text == last_text:
+            return
+        await _safe_edit(status_msg, text)
+        last_text = text
+
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(stop_event.wait(), timeout=0.5)
+
+    while not stop_event.is_set():
+        await flush_dl()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+
+
 async def execute_download(
     client: Client,
     chat_id: int,
@@ -147,49 +233,39 @@ async def execute_download(
     format_id: Optional[str] = None,
     mode: str = "mp4",
 ) -> None:
-    """Download media via yt-dlp in a worker thread and upload it to Telegram."""
-    work_dir = os.path.join(tempfile.gettempdir(), f"yt_{uuid.uuid4().hex}")
-    loop = asyncio.get_running_loop()
+    """Download media via yt-dlp on disk and upload it to Telegram."""
+    work_dir = _make_work_dir("yt")
+    dl_state: dict = {}
 
-    async def safe_edit(text: str) -> None:
-        try:
-            await status_msg.edit_text(text)
-        except Exception:
-            pass
-
-    def progress_cb(stage: str, downloaded: int, total: int) -> None:
-        if stage == "processing":
-            msg = f"🔧 **Processing / merging ({label})...**"
-        elif total > 0:
-            pct = (downloaded / total) * 100.0
-            msg = (
-                f"📥 **Downloading ({label})...**\n"
-                f"{generate_progress_bar(pct)}\n"
-                f"{format_bytes(downloaded)} / {format_bytes(total)}"
-            )
-        else:
-            msg = f"📥 **Downloading ({label})...**\nDownloaded: {format_bytes(downloaded)}"
-        asyncio.run_coroutine_threadsafe(safe_edit(msg), loop)
+    def progress_cb(stats: dict) -> None:
+        dl_state.update(stats)
 
     try:
         async with download_semaphore:
-            await safe_edit(f"⏳ **Starting download ({label})...**")
-            result = await asyncio.to_thread(
-                download_media,
-                url,
-                video_id,
-                work_dir,
-                quality,
-                format_id,
-                mode,
-                progress_cb,
-            )
+            await _safe_edit(status_msg, f"⏳ **Starting download ({label})...**")
+            stop_dl = asyncio.Event()
+            dl_task = asyncio.create_task(_stream_download_progress(status_msg, dl_state, stop_dl, label))
+            try:
+                result = await asyncio.to_thread(
+                    download_media,
+                    url,
+                    video_id,
+                    work_dir,
+                    quality,
+                    format_id,
+                    mode,
+                    progress_cb,
+                )
+            finally:
+                stop_dl.set()
+                await dl_task
 
             file_size = os.path.getsize(result.filepath)
             if file_size > MAX_TELEGRAM_UPLOAD_BYTES:
-                await safe_edit(
+                await _safe_edit(
+                    status_msg,
                     f"❌ File is `{format_bytes(file_size)}`, which exceeds Telegram's 2 GB limit. "
-                    "Please pick a smaller quality or format."
+                    "Please pick a smaller quality or format.",
                 )
                 return
 
@@ -207,9 +283,9 @@ async def execute_download(
                     f"{format_bytes(current)} / {format_bytes(total)}"
                 )
                 last_upload_time[0] = now
-                await safe_edit(text)
+                await _safe_edit(status_msg, text)
 
-            await safe_edit(f"📤 **Uploading ({label}) to Telegram...**\n{result.title}")
+            await _safe_edit(status_msg, f"📤 **Uploading ({label}) to Telegram...**\n{result.title}")
 
             if result.is_audio:
                 audio_kwargs: dict = {
@@ -249,7 +325,7 @@ async def execute_download(
         err_text = str(exc)
         if len(err_text) > 800:
             err_text = err_text[:800] + "..."
-        await safe_edit(f"❌ **Download / Upload failed:**\n`{err_text}`")
+        await _safe_edit(status_msg, f"❌ **Download / Upload failed:**\n`{err_text}`")
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -305,7 +381,7 @@ def _create_bot_client() -> Client:
             return
 
         status_msg = await message.reply_text("🔍 **Checking all available qualities & formats...**")
-        work_dir = os.path.join(tempfile.gettempdir(), f"yt_info_{uuid.uuid4().hex}")
+        work_dir = _make_work_dir("yt_info")
         try:
             formats_info = await asyncio.to_thread(inspect_video_formats, clean_url, work_dir)
             keyboard = build_dynamic_keyboard(formats_info)
@@ -389,8 +465,39 @@ def _schedule_bot_start() -> None:
         bot_start_task = asyncio.create_task(_start_bot_with_retry())
 
 
+def _get_storage_debug() -> dict:
+    """Inspect mount types for /, /app, and /tmp plus resolved temp/cache paths."""
+    mounts: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] in ("/", "/app", "/tmp", "/var/tmp"):
+                    mounts[parts[1]] = parts[2]
+    work_free_mb = shutil.disk_usage(WORK_ROOT).free // (1024 * 1024)
+    tmp_free_mb = shutil.disk_usage("/tmp").free // (1024 * 1024) if os.path.exists("/tmp") else 0
+    return {
+        "work_root": WORK_ROOT,
+        "tmpdir": tempfile.gettempdir(),
+        "xdg_cache_home": os.environ.get("XDG_CACHE_HOME", ""),
+        "work_free_mb": work_free_mb,
+        "tmp_free_mb": tmp_free_mb,
+        "mounts": mounts,
+    }
+
+
 @app.on_event("startup")
 async def on_startup() -> None:
+    os.makedirs(TMP_ROOT, exist_ok=True)
+    os.makedirs(CACHE_ROOT, exist_ok=True)
+    for stale in glob.glob(os.path.join(WORK_ROOT, "yt_*")):
+        shutil.rmtree(stale, ignore_errors=True)
+    for stale_tmp in glob.glob(os.path.join(TMP_ROOT, "*")):
+        if os.path.isdir(stale_tmp):
+            shutil.rmtree(stale_tmp, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.remove(stale_tmp)
     _schedule_bot_start()
 
 
@@ -418,4 +525,5 @@ async def ping() -> dict:
         "bot_configured": configured,
         "bot_connected": connected,
         "cookies": get_cookie_source_label(),
+        "storage": _get_storage_debug(),
     }

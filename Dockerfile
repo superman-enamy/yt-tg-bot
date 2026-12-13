@@ -10,7 +10,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install Deno JS runtime required by yt-dlp for YouTube JS challenge solving
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 
-ENV XDG_CACHE_HOME=/tmp/.cache \
+RUN mkdir -p /app/work/tmp /app/work/.cache/deno
+
+ENV XDG_CACHE_HOME=/app/work/.cache \
+    DENO_DIR=/app/work/.cache/deno \
+    TMPDIR=/app/work/tmp \
+    TEMP=/app/work/tmp \
+    TMP=/app/work/tmp \
     PYTHONUNBUFFERED=1
 
 COPY requirements.txt .

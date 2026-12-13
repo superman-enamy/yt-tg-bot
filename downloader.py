@@ -10,7 +10,6 @@ import os
 import re
 import shutil
 import subprocess
-import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -400,32 +399,40 @@ def download_media(
     quality: Optional[str] = None,
     format_id: Optional[str] = None,
     mode: str = "mp4",
-    progress_cb: Optional[Callable[[str, int, int], None]] = None,
+    progress_cb: Optional[Callable[[dict], None]] = None,
 ) -> DownloadResult:
     """Download an exact format_id+mode or target resolution via yt-dlp using custom cookies."""
     os.makedirs(work_dir, exist_ok=True)
     is_audio = mode == "mp3" or quality == "mp3"
     cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
 
-    last_report = [0.0]
-
     def hook(d: dict) -> None:
         if not progress_cb:
             return
         status = d.get("status")
-        now = time.time()
-        if status == "downloading" and now - last_report[0] >= 2.5:
-            downloaded = int(d.get("downloaded_bytes") or 0)
-            total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
-            last_report[0] = now
-            progress_cb("downloading", downloaded, total)
+        if status == "downloading":
+            progress_cb({
+                "stage": "downloading",
+                "downloaded": int(d.get("downloaded_bytes") or 0),
+                "total": int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0),
+                "speed": float(d.get("speed") or 0.0),
+                "eta": int(d.get("eta") or 0),
+            })
         elif status == "finished":
-            progress_cb("processing", int(d.get("downloaded_bytes") or 0), int(d.get("total_bytes") or 0))
+            progress_cb({
+                "stage": "processing",
+                "downloaded": int(d.get("downloaded_bytes") or 0),
+                "total": int(d.get("total_bytes") or 0),
+                "speed": 0.0,
+                "eta": 0,
+            })
 
     ydl_opts = _base_ydl_opts(cookie_path)
     ydl_opts.update({
-        "outtmpl": os.path.join(work_dir, "media.%(ext)s"),
-        "concurrent_fragment_downloads": 4,
+        "paths": {"home": work_dir, "temp": work_dir},
+        "outtmpl": "media.%(ext)s",
+        "concurrent_fragment_downloads": 1,
+        "buffersize": 65536,
         "progress_hooks": [hook],
     })
 
