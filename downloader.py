@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -20,6 +21,40 @@ import yt_dlp
 DEFAULT_LOCAL_COOKIE_PATH = "/storage/emulated/0/Download/cookie.txt"
 FFMPEG_LOCK = threading.Lock()
 EXTRACT_LOCK = threading.Lock()
+
+
+class JobCancelledError(yt_dlp.utils.DownloadCancelled):
+    """Raised when a user cancels an active inspection, download, or FFmpeg job."""
+
+
+def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user.")
+
+
+def _run_cancellable_subprocess(cmd: list[str], cancel_event: Optional[threading.Event]) -> int:
+    """Run a subprocess quietly while checking cancel_event every 150ms."""
+    _check_cancelled(cancel_event)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return rc
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                raise JobCancelledError("Cancelled by user.")
+            time.sleep(0.15)
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
 
 RES_LABELS = {
     4320: "4320p 8K",
@@ -235,15 +270,22 @@ def _candidate_score(fmt: dict, res: int, ext: str) -> tuple:
     return (is_h264, has_size, fps, tbr)
 
 
-def inspect_video_formats(url: str, work_dir: str) -> VideoFormatsInfo:
+def inspect_video_formats(
+    url: str,
+    work_dir: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> VideoFormatsInfo:
     """Extract all available MP4/WEBM resolutions and MP3 size estimate for a video."""
+    _check_cancelled(cancel_event)
     os.makedirs(work_dir, exist_ok=True)
     cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
     opts = _base_ydl_opts(cookie_path)
 
     with EXTRACT_LOCK:
+        _check_cancelled(cancel_event)
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
+    _check_cancelled(cancel_event)
 
     duration = int(info.get("duration") or 0)
     formats = info.get("formats") or []
@@ -325,8 +367,10 @@ def inspect_playlist_entries(
     url: str,
     playlist_items: Optional[str],
     work_dir: str,
+    cancel_event: Optional[threading.Event] = None,
 ) -> PlaylistInfo:
     """Extract flat entries for a playlist (optionally sliced by 1-based playlist_items like '41-60')."""
+    _check_cancelled(cancel_event)
     os.makedirs(work_dir, exist_ok=True)
     cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
     opts = _base_ydl_opts(cookie_path)
@@ -339,8 +383,10 @@ def inspect_playlist_entries(
         opts["playlist_items"] = playlist_items
 
     with EXTRACT_LOCK:
+        _check_cancelled(cancel_event)
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
+    _check_cancelled(cancel_event)
 
     info = info or {}
     start_hint = 1
@@ -432,8 +478,9 @@ def get_stream_codecs(filepath: str) -> tuple[str, str]:
         return "", ""
 
 
-def ensure_streamable_mp4(filepath: str) -> str:
+def ensure_streamable_mp4(filepath: str, cancel_event: Optional[threading.Event] = None) -> str:
     """Ensure any downloaded video is a faststart .mp4 container so Telegram always streams it as Video."""
+    _check_cancelled(cancel_event)
     work_dir = os.path.dirname(filepath)
     out_path = os.path.join(work_dir, "media_streamable.mp4")
     if os.path.abspath(filepath) == os.path.abspath(out_path):
@@ -444,6 +491,7 @@ def ensure_streamable_mp4(filepath: str) -> str:
     audio_args = ["-c:a", "copy"] if acodec in mp4_compatible_audio else ["-c:a", "aac", "-b:a", "192k"]
 
     with FFMPEG_LOCK:
+        _check_cancelled(cancel_event)
         # Attempt 1: Fast lossless video copy + compatible audio + MOOV faststart into .mp4
         remux_cmd = [
             "ffmpeg", "-y", "-i", filepath,
@@ -453,17 +501,22 @@ def ensure_streamable_mp4(filepath: str) -> str:
             out_path,
         ]
         try:
-            res = subprocess.run(remux_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            if res.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+            rc = _run_cancellable_subprocess(remux_cmd, cancel_event)
+            if rc == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
                 if os.path.exists(filepath):
                     os.remove(filepath)
                 return out_path
+        except JobCancelledError:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            raise
         except Exception:
             pass
 
         if os.path.exists(out_path):
             os.remove(out_path)
 
+        _check_cancelled(cancel_event)
         # Attempt 2: Transcode fallback (e.g., VP8/Theora that MP4 container cannot copy directly)
         transcode_cmd = [
             "ffmpeg", "-y", "-i", filepath,
@@ -475,11 +528,15 @@ def ensure_streamable_mp4(filepath: str) -> str:
             out_path,
         ]
         try:
-            res = subprocess.run(transcode_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            if res.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+            rc = _run_cancellable_subprocess(transcode_cmd, cancel_event)
+            if rc == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
                 if os.path.exists(filepath):
                     os.remove(filepath)
                 return out_path
+        except JobCancelledError:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            raise
         except Exception:
             pass
 
@@ -489,8 +546,14 @@ def ensure_streamable_mp4(filepath: str) -> str:
     return filepath
 
 
-def download_thumbnail(video_id: Optional[str], thumb_url: Optional[str], work_dir: str) -> Optional[str]:
+def download_thumbnail(
+    video_id: Optional[str],
+    thumb_url: Optional[str],
+    work_dir: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[str]:
     """Download a video thumbnail and convert it to a <=320px JPEG required by Telegram."""
+    _check_cancelled(cancel_event)
     candidates = []
     if thumb_url:
         candidates.append(thumb_url)
@@ -505,20 +568,21 @@ def download_thumbnail(video_id: Optional[str], thumb_url: Optional[str], work_d
 
     with httpx.Client(timeout=15.0, follow_redirects=True) as client:
         for url in candidates:
+            _check_cancelled(cancel_event)
             try:
                 resp = client.get(url)
                 if resp.status_code != 200 or not resp.content:
                     continue
                 with open(raw_path, "wb") as tf:
                     tf.write(resp.content)
-                subprocess.run(
+                rc = _run_cancellable_subprocess(
                     ["ffmpeg", "-y", "-i", raw_path, "-vf", "scale=320:-1", "-q:v", "3", jpg_path],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    cancel_event,
                 )
-                if os.path.exists(jpg_path) and os.path.getsize(jpg_path) > 0:
+                if rc == 0 and os.path.exists(jpg_path) and os.path.getsize(jpg_path) > 0:
                     return jpg_path
+            except JobCancelledError:
+                raise
             except Exception:
                 continue
     return None
@@ -556,13 +620,16 @@ def download_media(
     format_id: Optional[str] = None,
     mode: str = "mp4",
     progress_cb: Optional[Callable[[dict], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> DownloadResult:
     """Download an exact format_id+mode or target resolution via yt-dlp using custom cookies."""
+    _check_cancelled(cancel_event)
     os.makedirs(work_dir, exist_ok=True)
     is_audio = mode == "mp3" or quality == "mp3"
     cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
 
     def hook(d: dict) -> None:
+        _check_cancelled(cancel_event)
         if not progress_cb:
             return
         status = d.get("status")
@@ -583,6 +650,9 @@ def download_media(
                 "eta": 0,
             })
 
+    def pp_hook(d: dict) -> None:
+        _check_cancelled(cancel_event)
+
     ydl_opts = _base_ydl_opts(cookie_path)
     ydl_opts.update({
         "paths": {"home": work_dir, "temp": work_dir},
@@ -590,6 +660,7 @@ def download_media(
         "concurrent_fragment_downloads": 1,
         "buffersize": 65536,
         "progress_hooks": [hook],
+        "postprocessor_hooks": [pp_hook],
     })
 
     if is_audio:
@@ -627,17 +698,25 @@ def download_media(
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
+    _check_cancelled(cancel_event)
 
     filepath = _find_downloaded_file(info, work_dir, is_audio)
     if not is_audio:
-        filepath = ensure_streamable_mp4(filepath)
+        filepath = ensure_streamable_mp4(filepath, cancel_event=cancel_event)
+    _check_cancelled(cancel_event)
 
     raw_title = str(info.get("title") or "YouTube Video").strip()
     duration, width, height = get_video_metadata(filepath)
     if duration <= 0:
         duration = int(info.get("duration") or 0)
 
-    thumb_path = download_thumbnail(video_id or info.get("id"), info.get("thumbnail"), work_dir)
+    thumb_path = download_thumbnail(
+        video_id or info.get("id"),
+        info.get("thumbnail"),
+        work_dir,
+        cancel_event=cancel_event,
+    )
+    _check_cancelled(cancel_event)
 
     return DownloadResult(
         filepath=filepath,

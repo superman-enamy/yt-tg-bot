@@ -13,6 +13,7 @@ FastAPI + Pyrogram Telegram bot powered by `yt-dlp[default]`, `ffmpeg`, and `den
 - **Direct Quick Flag Mode (`-q`):** Skip quality buttons using flags like `-q 1080p`, `-q 480p webm`, `-q 1080w`, `-q 4k`, or `-q mp3`.
 - **Multi-Line Batch Processing:** Send multiple YouTube links in one message (one per line) with individual `-q` flags or a single shared `-q` line.
 - **Playlist & Range Support:** Download full playlists or specific index ranges (such as `41-60` or `from 41 to 60`), either interactively with a quality picker or directly with `-q`.
+- **Instant Cancel & Cleanup (Any Stage):** Inline **❌ Cancel** buttons appear on format menus, queued jobs, active downloads (`yt-dlp`), FFmpeg conversions, uploads (`stop_transmission`), and whole playlist batches (**🛑 Cancel Whole Playlist** / **❌ Cancel Video**) — cancelling stops processing immediately and deletes all temp files on disk.
 - **Disk-Backed Storage (`/app/work`):** Downloads, `yt-dlp` temp chunks, FFmpeg faststart intermediates, and `deno`/`yt-dlp` caches write to `/app/work` (`overlay` disk) instead of RAM-backed `/tmp` (`tmpfs`), keeping 512 MB free-tier containers stable.
 - **Health Endpoint (`GET /`):** Reports bot connection state, cookie source, parallel worker limits, and container mount/disk stats on port `8080`, with background `FloodWait` startup retries.
 
