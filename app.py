@@ -83,6 +83,76 @@ def _safe_video_filename(title: str) -> str:
     return f"{cleaned or 'video'}.mp4"
 
 
+_RES_TOKEN = r"(8k|4320|4k|2160|2k|1440|1080|720|480|360|240|144)"
+_QUALITY_FLAG_RE = re.compile(
+    rf"(?:^|\s)-q\s*(?:"
+    rf"(?P<pre_fmt>webm|mp4)\s+(?P<pre_res>{_RES_TOKEN})p?\b"
+    rf"|(?P<res>{_RES_TOKEN})p?(?:(?P<attached_fmt>w|webm|mp4)\b|(?:\s+(?P<spaced_fmt>webm|mp4)\b))?"
+    rf"|(?P<only_fmt>webm|mp4|mp3)\b"
+    rf")",
+    re.IGNORECASE,
+)
+
+
+def _parse_quality_flag(text: str) -> tuple[Optional[tuple[str, str, str]], str]:
+    """Parse `-q` flag (including `480p webm`, `1080w`, `webm`, `mp3`) and return ((quality, mode, label), rest)."""
+    match = _QUALITY_FLAG_RE.search(text or "")
+    if not match:
+        return None, (text or "").strip()
+
+    only_fmt = match.group("only_fmt")
+    if only_fmt:
+        fmt = only_fmt.lower()
+        if fmt == "mp3":
+            spec = ("mp3", "mp3", "MP3")
+        elif fmt == "webm":
+            spec = ("2160", "webm", "WEBM")
+        else:
+            spec = ("2160", "mp4", "MP4")
+    else:
+        raw_res = (match.group("pre_res") or match.group("res")).lower()
+        raw_fmt = (match.group("pre_fmt") or match.group("attached_fmt") or match.group("spaced_fmt") or "mp4").lower()
+        mode = "webm" if raw_fmt in ("w", "webm") else "mp4"
+        quality = QUALITY_ALIASES[raw_res]
+        res_label = raw_res.upper() if raw_res.endswith("k") else f"{raw_res}P"
+        label = f"{res_label} WEBM" if mode == "webm" else res_label
+        spec = (quality, mode, label)
+
+    remainder = re.sub(r"\s+", " ", text[: match.start()] + " " + text[match.end() :]).strip()
+    return spec, remainder
+
+
+def _extract_line_url(text: str, video_id: str) -> str:
+    """Return the clean HTTP(S) YouTube URL containing video_id, or canonical watch URL."""
+    for token in re.findall(r"https?://\S+", text):
+        cleaned = token.rstrip(".,;:!?)\"'`")
+        if extract_video_id(cleaned) == video_id:
+            return cleaned
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def _parse_batch_requests(text: str) -> list[tuple[str, str, Optional[tuple[str, str, str]]]]:
+    """Parse single-line or multi-line YouTube requests with optional per-line or shared `-q` flags."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    parsed_lines: list[tuple[Optional[str], Optional[str], Optional[tuple[str, str, str]]]] = []
+    default_spec: Optional[tuple[str, str, str]] = None
+
+    for line in lines:
+        spec, remainder = _parse_quality_flag(line)
+        vid = extract_video_id(remainder) or extract_video_id(line)
+        if vid:
+            url = _extract_line_url(remainder or line, vid)
+            parsed_lines.append((url, vid, spec))
+        elif spec:
+            default_spec = spec
+
+    requests_out: list[tuple[str, str, Optional[tuple[str, str, str]]]] = []
+    for url, vid, spec in parsed_lines:
+        if url and vid:
+            requests_out.append((url, vid, spec or default_spec))
+    return requests_out
+
+
 def _make_work_dir(prefix: str) -> str:
     """Create an isolated per-job directory under disk-backed WORK_ROOT."""
     path = os.path.join(WORK_ROOT, f"{prefix}_{uuid.uuid4().hex}")
@@ -375,60 +445,73 @@ def _create_bot_client() -> Client:
             "👋 **YouTube Downloader Bot (yt-dlp)**\n\n"
             "Send any YouTube link and I'll check all available qualities (**up to 4K/8K**), "
             "formats (**MP4 / WEBM / MP3**), and sizes.\n"
-            "⚡ Supports **parallel downloads & uploads**, and converts any video format (including WEBM) "
-            "into **streamable MP4 video**.\n\n"
-            "Quick command: `https://youtu.be/... -q 4k` / `-q 1080p` / `-q mp3`\n"
+            "⚡ Supports **parallel downloads & uploads**, **multi-line batch links** (one video per line), "
+            "and converts any video format (including WEBM) into **streamable MP4 video**.\n\n"
+            "**Quick commands:**\n"
+            "• `https://youtu.be/... -q 1080p`\n"
+            "• `https://youtu.be/... -q 480p webm` (or `-q 480w`)\n"
+            "• `https://youtu.be/... -q 1080p webm` (or `-q 1080w`)\n"
+            "• `https://youtu.be/... -q 4k` / `-q mp3`\n"
             f"🍪 Cookies: `{cookie_state}`"
         )
 
     @client.on_message(filters.text & filters.regex(r"(youtube\.com|youtu\.be)"))
     async def process_video(cli: Client, message: Message) -> None:
-        text = (message.text or "").strip()
-        q_regex = r"-q\s*(8k|4320|4k|2160|2k|1440|1080|720|480|360|240|144|mp3)p?"
-        quality_match = re.search(q_regex, text, re.IGNORECASE)
-        raw_q = quality_match.group(1).lower() if quality_match else None
-        quality = QUALITY_ALIASES.get(raw_q) if raw_q else None
-        clean_url = re.sub(q_regex, "", text, flags=re.IGNORECASE).strip()
-
-        video_id = extract_video_id(clean_url)
-        if not video_id:
+        items = _parse_batch_requests(message.text or "")
+        if not items:
             await message.reply_text("❌ Could not extract a YouTube video ID from that link.")
             return
 
-        if quality:
-            status_msg = await message.reply_text(f"⏳ Preparing `{raw_q}` download...")
-            mode = "mp3" if quality == "mp3" else "mp4"
-            await execute_download(
-                cli,
-                message.chat.id,
-                clean_url,
-                video_id,
-                status_msg,
-                label=raw_q.upper(),
-                quality=quality,
-                mode=mode,
-            )
-            return
+        async def _handle_item(
+            url: str,
+            video_id: str,
+            spec: Optional[tuple[str, str, str]],
+            status_msg: Message,
+        ) -> None:
+            if spec:
+                quality, mode, label = spec
+                await execute_download(
+                    cli,
+                    message.chat.id,
+                    url,
+                    video_id,
+                    status_msg,
+                    label=label,
+                    quality=quality,
+                    mode=mode,
+                )
+                return
 
-        status_msg = await message.reply_text("🔍 **Checking all available qualities & formats...**")
-        work_dir = _make_work_dir("yt_info")
-        try:
-            formats_info = await asyncio.to_thread(inspect_video_formats, clean_url, work_dir)
-            keyboard = build_dynamic_keyboard(formats_info)
-            dur_str = format_duration(formats_info.duration)
-            await status_msg.edit_text(
-                f"🎬 **{formats_info.title}**\n"
-                f"⏱ Duration: `{dur_str}`\n\n"
-                "Choose quality & format:",
-                reply_markup=keyboard,
-            )
-        except Exception as exc:
-            err = str(exc)
-            if len(err) > 700:
-                err = err[:700] + "..."
-            await status_msg.edit_text(f"❌ **Failed to fetch video formats:**\n`{err}`")
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            work_dir = _make_work_dir("yt_info")
+            try:
+                formats_info = await asyncio.to_thread(inspect_video_formats, url, work_dir)
+                keyboard = build_dynamic_keyboard(formats_info)
+                dur_str = format_duration(formats_info.duration)
+                await status_msg.edit_text(
+                    f"🎬 **{formats_info.title}**\n"
+                    f"⏱ Duration: `{dur_str}`\n\n"
+                    "Choose quality & format:",
+                    reply_markup=keyboard,
+                )
+            except Exception as exc:
+                err = str(exc)
+                if len(err) > 700:
+                    err = err[:700] + "..."
+                await _safe_edit(status_msg, f"❌ **Failed to fetch video formats:**\n`{err}`")
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        prepared: list[tuple[str, str, Optional[tuple[str, str, str]], Message]] = []
+        for idx, (url, video_id, spec) in enumerate(items, start=1):
+            prefix = f"[{idx}/{len(items)}] " if len(items) > 1 else ""
+            if spec:
+                _, _, label = spec
+                status_msg = await message.reply_text(f"⏳ {prefix}Preparing `{label}` download...")
+            else:
+                status_msg = await message.reply_text(f"🔍 {prefix}**Checking all available qualities & formats...**")
+            prepared.append((url, video_id, spec, status_msg))
+
+        await asyncio.gather(*(_handle_item(url, vid, spec, sm) for url, vid, spec, sm in prepared))
 
     @client.on_callback_query(filters.regex(r"^dl\|"))
     async def on_quality_selected(cli: Client, callback_query: CallbackQuery) -> None:

@@ -529,9 +529,13 @@ def download_media(
             ydl_opts["format"] = f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}"
             ydl_opts["merge_output_format"] = "mp4"
     else:
-        target_res = int(quality or 1080)
-        ydl_opts["format"] = "bv*+ba/b"
-        ydl_opts["format_sort"] = [f"res:{target_res}", "ext:mp4:m4a", "vcodec:h264"]
+        target_res = int(quality) if (quality and str(quality).isdigit()) else 1080
+        if mode == "webm":
+            ydl_opts["format"] = "bv*[ext=webm]+ba[ext=m4a]/bv*[ext=webm]+ba/bv*+ba/b"
+            ydl_opts["format_sort"] = [f"res:{target_res}", "vext:webm", "aext:m4a:webm"]
+        else:
+            ydl_opts["format"] = "bv*+ba/b"
+            ydl_opts["format_sort"] = [f"res:{target_res}", "ext:mp4:m4a", "vcodec:h264"]
         ydl_opts["merge_output_format"] = "mp4"
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
