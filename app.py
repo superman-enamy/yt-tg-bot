@@ -16,6 +16,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -25,10 +26,15 @@ from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from downloader import (
+    PlaylistEntry,
+    PlaylistInfo,
     VideoFormatsInfo,
+    canonical_playlist_url,
     download_media,
+    extract_playlist_id,
     extract_video_id,
     get_cookie_source_label,
+    inspect_playlist_entries,
     inspect_video_formats,
 )
 
@@ -74,6 +80,32 @@ MAX_PARALLEL_DOWNLOADS = max(1, int(os.environ.get("MAX_PARALLEL_DOWNLOADS", "2"
 MAX_PARALLEL_UPLOADS = max(1, int(os.environ.get("MAX_PARALLEL_UPLOADS", "2")))
 download_semaphore = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
 upload_semaphore = asyncio.Semaphore(MAX_PARALLEL_UPLOADS)
+PENDING_PLAYLISTS: dict[str, tuple[PlaylistInfo, Optional[str]]] = {}
+PLAYLIST_QUALITY_CHOICES: list[tuple[str, str, str]] = [
+    ("2160", "mp4", "4K"),
+    ("2160", "webm", "4K"),
+    ("1440", "mp4", "2K"),
+    ("1440", "webm", "2K"),
+    ("1080", "mp4", "1080p"),
+    ("1080", "webm", "1080p"),
+    ("720", "mp4", "720p"),
+    ("720", "webm", "720p"),
+    ("480", "mp4", "480p"),
+    ("480", "webm", "480p"),
+    ("360", "mp4", "360p"),
+    ("mp3", "mp3", "MP3 Audio"),
+]
+
+
+@dataclass
+class BatchItem:
+    """Normalized video or playlist request parsed from a user message line."""
+
+    kind: str  # "video" or "playlist"
+    url: str
+    item_id: str
+    spec: Optional[tuple[str, str, str]]
+    range_str: Optional[str] = None
 
 
 def _safe_video_filename(title: str) -> str:
@@ -166,35 +198,120 @@ def _parse_quality_flag(text: str) -> tuple[Optional[tuple[str, str, str]], str]
     return spec, remainder
 
 
-def _extract_line_url(text: str, video_id: str) -> str:
-    """Return the clean HTTP(S) YouTube URL containing video_id, or canonical watch URL."""
-    for token in re.findall(r"https?://\S+", text):
-        cleaned = token.rstrip(".,;:!?)\"'`")
-        if extract_video_id(cleaned) == video_id:
-            return cleaned
-    return f"https://www.youtube.com/watch?v={video_id}"
+_YOUTUBE_URL_RE = re.compile(
+    r"(?:https?://)?(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)/\S+",
+    re.IGNORECASE,
+)
+_RANGE_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:-r|--range)\s*(\d{1,5})(?:\s*(?:-|to|\.\.|:)\s*(\d{1,5}))?(?=\s|$)",
+    re.IGNORECASE,
+)
+_RANGE_PLAIN_RE = re.compile(
+    r"(?:^|\s)(?:from\s+)?(\d{1,5})\s*(?:-|to|\.\.|:)\s*(\d{1,5})(?=\s|$)",
+    re.IGNORECASE,
+)
 
 
-def _parse_batch_requests(text: str) -> list[tuple[str, str, Optional[tuple[str, str, str]]]]:
-    """Parse single-line or multi-line YouTube requests with optional per-line or shared `-q` flags."""
+def _parse_range_flag(text: str) -> tuple[Optional[str], str]:
+    """Parse playlist range like '41-60', 'from 41 to 60', or '-r 41-60' into 'start-end'."""
+    raw = (text or "").strip()
+    if not raw:
+        return None, ""
+    for pattern in (_RANGE_FLAG_RE, _RANGE_PLAIN_RE):
+        match = pattern.search(raw)
+        if not match:
+            continue
+        start = max(1, int(match.group(1)))
+        end = int(match.group(2)) if match.group(2) else start
+        if end < start:
+            start, end = end, start
+        range_str = f"{start}" if (match.group(2) is None and pattern is _RANGE_FLAG_RE) else f"{start}-{end}"
+        remainder = re.sub(r"\s+", " ", raw[: match.start()] + " " + raw[match.end() :]).strip()
+        return range_str, remainder
+    return None, raw
+
+
+def _extract_youtube_token(line: str) -> tuple[Optional[str], str]:
+    """Extract the first YouTube URL token (if any) and return (clean_url, remaining_text)."""
+    match = _YOUTUBE_URL_RE.search(line or "")
+    if not match:
+        return None, (line or "").strip()
+    token = match.group(0).rstrip(".,;:!?)\"'`")
+    if not token.lower().startswith(("http://", "https://")):
+        token = f"https://{token}"
+    remainder = re.sub(r"\s+", " ", line[: match.start()] + " " + line[match.end() :]).strip()
+    return token, remainder
+
+
+def _parse_batch_requests(text: str) -> list[BatchItem]:
+    """Parse single/multi-line video or playlist requests with optional `-q` and range flags."""
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
-    parsed_lines: list[tuple[Optional[str], Optional[str], Optional[tuple[str, str, str]]]] = []
+    raw_items: list[BatchItem] = []
     default_spec: Optional[tuple[str, str, str]] = None
+    default_range: Optional[str] = None
 
     for line in lines:
-        spec, remainder = _parse_quality_flag(line)
-        vid = extract_video_id(remainder) or extract_video_id(line)
-        if vid:
-            url = _extract_line_url(remainder or line, vid)
-            parsed_lines.append((url, vid, spec))
-        elif spec:
-            default_spec = spec
+        url_token, non_url_text = _extract_youtube_token(line)
+        spec, after_q = _parse_quality_flag(non_url_text)
+        range_str, _ = _parse_range_flag(after_q)
 
-    requests_out: list[tuple[str, str, Optional[tuple[str, str, str]]]] = []
-    for url, vid, spec in parsed_lines:
-        if url and vid:
-            requests_out.append((url, vid, spec or default_spec))
-    return requests_out
+        if not url_token:
+            if spec:
+                default_spec = spec
+            if range_str:
+                default_range = range_str
+            continue
+
+        pid = extract_playlist_id(url_token)
+        vid = extract_video_id(url_token)
+        is_explicit_playlist = bool(pid and ("/playlist" in url_token.lower() or not vid or range_str))
+        if is_explicit_playlist and pid:
+            raw_items.append(
+                BatchItem(
+                    kind="playlist",
+                    url=canonical_playlist_url(pid),
+                    item_id=pid,
+                    spec=spec,
+                    range_str=range_str,
+                )
+            )
+        elif vid:
+            raw_items.append(
+                BatchItem(
+                    kind="video",
+                    url=url_token,
+                    item_id=vid,
+                    spec=spec,
+                    range_str=range_str,
+                )
+            )
+
+    resolved: list[BatchItem] = []
+    for item in raw_items:
+        eff_spec = item.spec or default_spec
+        eff_range = item.range_str or default_range
+        if item.kind == "video" and extract_playlist_id(item.url) and eff_range:
+            pid = extract_playlist_id(item.url) or item.item_id
+            resolved.append(
+                BatchItem(
+                    kind="playlist",
+                    url=canonical_playlist_url(pid),
+                    item_id=pid,
+                    spec=eff_spec,
+                    range_str=eff_range,
+                )
+            )
+        else:
+            resolved.append(
+                BatchItem(
+                    kind=item.kind,
+                    url=item.url,
+                    item_id=item.item_id,
+                    spec=eff_spec,
+                    range_str=eff_range,
+                )
+            )
+    return resolved
 
 
 def _make_work_dir(prefix: str) -> str:
@@ -280,8 +397,30 @@ def build_dynamic_keyboard(info: VideoFormatsInfo) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-async def _safe_edit(status_msg: Message, text: str) -> None:
+def build_playlist_keyboard(pl_key: str) -> InlineKeyboardMarkup:
+    """Build inline quality/format picker buttons for a playlist batch."""
+    rows: list[list[InlineKeyboardButton]] = []
+    current_row: list[InlineKeyboardButton] = []
+    for quality, mode, title in PLAYLIST_QUALITY_CHOICES:
+        if mode == "mp3":
+            btn_text = f"🎵 {title}"
+        else:
+            icon = "🎬" if mode == "mp4" else "🎞"
+            btn_text = f"{icon} {title} · {mode.upper()}"
+        cb = f"pl|{pl_key}|{quality}|{mode}"
+        current_row.append(InlineKeyboardButton(btn_text, callback_data=cb))
+        if len(current_row) == 2:
+            rows.append(current_row)
+            current_row = []
+    if current_row:
+        rows.append(current_row)
+    return InlineKeyboardMarkup(rows)
+
+
+async def _safe_edit(status_msg: Optional[Message], text: str) -> None:
     """Edit a Telegram status message while tolerating duplicate text and FloodWait."""
+    if status_msg is None:
+        return
     try:
         await status_msg.edit_text(text)
     except MessageNotModified:
@@ -290,6 +429,18 @@ async def _safe_edit(status_msg: Message, text: str) -> None:
         await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
     except Exception:
         pass
+
+
+async def _safe_send_message(client: Client, chat_id: int, text: str) -> Optional[Message]:
+    """Send a Telegram status message, tolerating FloodWait."""
+    for _ in range(2):
+        try:
+            return await client.send_message(chat_id, text)
+        except FloodWait as fw:
+            await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
+        except Exception:
+            return None
+    return None
 
 
 async def _stream_download_progress(
@@ -351,27 +502,32 @@ async def execute_download(
     chat_id: int,
     url: str,
     video_id: Optional[str],
-    status_msg: Message,
+    status_msg: Optional[Message],
     label: str,
     quality: Optional[str] = None,
     format_id: Optional[str] = None,
     mode: str = "mp4",
-) -> None:
+    item_prefix: str = "",
+) -> bool:
     """Download media via yt-dlp on disk and upload it in parallel as streamable video/audio."""
     work_dir = _make_work_dir("yt")
     dl_state: dict = {}
+    display_label = f"{item_prefix}{label}"
 
     def progress_cb(stats: dict) -> None:
         dl_state.update(stats)
 
     try:
-        if download_semaphore.locked():
-            await _safe_edit(status_msg, f"⏳ **Queued for download ({label})...**")
+        if status_msg is not None and download_semaphore.locked():
+            await _safe_edit(status_msg, f"⏳ **Queued for download ({display_label})...**")
 
         async with download_semaphore:
-            await _safe_edit(status_msg, f"⏳ **Starting download ({label})...**")
+            if status_msg is None:
+                status_msg = await _safe_send_message(client, chat_id, f"⏳ **Starting download ({display_label})...**")
+            else:
+                await _safe_edit(status_msg, f"⏳ **Starting download ({display_label})...**")
             stop_dl = asyncio.Event()
-            dl_task = asyncio.create_task(_stream_download_progress(status_msg, dl_state, stop_dl, label))
+            dl_task = asyncio.create_task(_stream_download_progress(status_msg, dl_state, stop_dl, display_label))
             try:
                 result = await asyncio.to_thread(
                     download_media,
@@ -391,13 +547,13 @@ async def execute_download(
         if file_size > MAX_TELEGRAM_UPLOAD_BYTES:
             await _safe_edit(
                 status_msg,
-                f"❌ File is `{format_bytes(file_size)}`, which exceeds Telegram's 2 GB limit. "
+                f"❌ `{display_label}` file is `{format_bytes(file_size)}`, which exceeds Telegram's 2 GB limit. "
                 "Please pick a smaller quality or format.",
             )
-            return
+            return False
 
         if upload_semaphore.locked():
-            await _safe_edit(status_msg, f"⏳ **Queued for upload ({label})...**\n{result.title}")
+            await _safe_edit(status_msg, f"⏳ **Queued for upload ({display_label})...**\n{result.title}")
 
         async with upload_semaphore:
             last_upload_time = [time.time()]
@@ -417,7 +573,7 @@ async def execute_download(
                 if eta > 0:
                     meta_parts.append(f"ETA {eta}s")
                 text = (
-                    f"📤 **Uploading ({label}) to Telegram...**\n"
+                    f"📤 **Uploading ({display_label}) to Telegram...**\n"
                     f"{result.title}\n"
                     f"{generate_progress_bar(pct)}\n"
                     + " · ".join(meta_parts)
@@ -425,7 +581,7 @@ async def execute_download(
                 last_upload_time[0] = now
                 await _safe_edit(status_msg, text)
 
-            await _safe_edit(status_msg, f"📤 **Uploading ({label}) to Telegram...**\n{result.title}")
+            await _safe_edit(status_msg, f"📤 **Uploading ({display_label}) to Telegram...**\n{result.title}")
 
             if result.is_audio:
                 caption = _build_media_caption(result.title, "MP3 (192kbps)", file_size, is_audio=True)
@@ -462,16 +618,73 @@ async def execute_download(
                     video_kwargs["thumb"] = result.thumb_path
                 await client.send_video(**video_kwargs)
 
-        with contextlib.suppress(Exception):
-            await status_msg.delete()
+        if status_msg is not None:
+            with contextlib.suppress(Exception):
+                await status_msg.delete()
+        return True
 
     except Exception as exc:
         err_text = str(exc)
         if len(err_text) > 800:
             err_text = err_text[:800] + "..."
-        await _safe_edit(status_msg, f"❌ **Download / Upload failed:**\n`{err_text}`")
+        if status_msg is None:
+            status_msg = await _safe_send_message(
+                client, chat_id, f"❌ **{display_label} Download / Upload failed:**\n`{err_text}`"
+            )
+        else:
+            await _safe_edit(status_msg, f"❌ **{display_label} Download / Upload failed:**\n`{err_text}`")
+        return False
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def execute_playlist_download(
+    client: Client,
+    chat_id: int,
+    playlist_info: PlaylistInfo,
+    range_str: Optional[str],
+    summary_msg: Message,
+    quality: str,
+    mode: str,
+    label: str,
+) -> None:
+    """Download and upload all entries in a playlist/range concurrently via the 2+2 pipeline."""
+    entries = playlist_info.entries
+    range_label = range_str or f"1-{len(entries)}"
+    await _safe_edit(
+        summary_msg,
+        f"📑 **{playlist_info.title}**\n"
+        f"🎯 Range: `{range_label}` · Total: `{len(entries)}` videos · `{label}`\n"
+        "⚡ Starting parallel download & upload pipeline...",
+    )
+
+    async def _run_entry(entry: PlaylistEntry) -> bool:
+        return await execute_download(
+            client=client,
+            chat_id=chat_id,
+            url=entry.url,
+            video_id=entry.video_id,
+            status_msg=None,
+            label=label,
+            quality=quality,
+            mode=mode,
+            item_prefix=f"#{entry.index} ",
+        )
+
+    results = await asyncio.gather(*(_run_entry(entry) for entry in entries))
+    ok_count = sum(1 for r in results if r)
+    fail_count = len(results) - ok_count
+    status_line = (
+        f"✅ Completed `{ok_count}/{len(results)}` uploads!"
+        if fail_count == 0
+        else f"⚠️ Uploaded `{ok_count}/{len(results)}` · Failed/Skipped: `{fail_count}`"
+    )
+    await _safe_edit(
+        summary_msg,
+        f"📑 **{playlist_info.title}**\n"
+        f"🎯 Range: `{range_label}` · `{label}`\n"
+        f"{status_line}",
+    )
 
 
 def _create_bot_client() -> Client:
@@ -490,15 +703,15 @@ def _create_bot_client() -> Client:
         cookie_state = get_cookie_source_label()
         await message.reply_text(
             "👋 **YouTube Downloader Bot (yt-dlp)**\n\n"
-            "Send any YouTube link and I'll check all available qualities (**up to 4K/8K**), "
-            "formats (**MP4 / WEBM / MP3**), and sizes.\n"
-            "⚡ Supports **parallel downloads & uploads**, **multi-line batch links** (one video per line), "
-            "and converts any video format (including WEBM) into **streamable MP4 video**.\n\n"
+            "Send any YouTube video or playlist link and choose quality (**up to 4K/8K**), "
+            "format (**MP4 / WEBM / MP3**), or use quick commands.\n"
+            "⚡ Supports **parallel downloads & uploads**, **multi-line batch links**, **playlist ranges** (`41-60`), "
+            "and always uploads videos as **streamable MP4** with **Title + Quality + Size**.\n\n"
             "**Quick commands:**\n"
             "• `https://youtu.be/... -q 1080p`\n"
             "• `https://youtu.be/... -q 480p webm` (or `-q 480w`)\n"
             "• `https://youtu.be/... -q 1080p webm` (or `-q 1080w`)\n"
-            "• `https://youtu.be/... -q 4k` / `-q mp3`\n"
+            "• `https://youtube.com/playlist?list=... 41-60 -q 1080p webm`\n"
             f"🍪 Cookies: `{cookie_state}`"
         )
 
@@ -506,32 +719,74 @@ def _create_bot_client() -> Client:
     async def process_video(cli: Client, message: Message) -> None:
         items = _parse_batch_requests(message.text or "")
         if not items:
-            await message.reply_text("❌ Could not extract a YouTube video ID from that link.")
+            await message.reply_text("❌ Could not extract a YouTube video or playlist ID from that link.")
             return
 
-        async def _handle_item(
-            url: str,
-            video_id: str,
-            spec: Optional[tuple[str, str, str]],
-            status_msg: Message,
-        ) -> None:
-            if spec:
-                quality, mode, label = spec
+        async def _handle_item(item: BatchItem, status_msg: Message, total_items: int, pos: int) -> None:
+            if item.kind == "playlist":
+                work_dir = _make_work_dir("yt_pl")
+                try:
+                    pl_info = await asyncio.to_thread(inspect_playlist_entries, item.url, item.range_str, work_dir)
+                except Exception as exc:
+                    err = str(exc)
+                    if len(err) > 700:
+                        err = err[:700] + "..."
+                    await _safe_edit(status_msg, f"❌ **Failed to fetch playlist:**\n`{err}`")
+                    return
+                finally:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+
+                if not pl_info.entries:
+                    rng_msg = f" for range `{item.range_str}`" if item.range_str else ""
+                    await _safe_edit(status_msg, f"❌ No downloadable videos found in playlist{rng_msg}.")
+                    return
+
+                if item.spec:
+                    quality, mode, label = item.spec
+                    await execute_playlist_download(
+                        cli,
+                        message.chat.id,
+                        pl_info,
+                        item.range_str,
+                        status_msg,
+                        quality=quality,
+                        mode=mode,
+                        label=label,
+                    )
+                    return
+
+                pl_key = uuid.uuid4().hex[:8]
+                if len(PENDING_PLAYLISTS) >= 100:
+                    PENDING_PLAYLISTS.pop(next(iter(PENDING_PLAYLISTS)))
+                PENDING_PLAYLISTS[pl_key] = (pl_info, item.range_str)
+                range_label = item.range_str or f"1-{len(pl_info.entries)}"
+                await status_msg.edit_text(
+                    f"📑 **{pl_info.title}**\n"
+                    f"🎯 Range: `{range_label}` · Found `{len(pl_info.entries)}` videos\n\n"
+                    "Choose quality & format for all selected videos:",
+                    reply_markup=build_playlist_keyboard(pl_key),
+                )
+                return
+
+            item_prefix = f"[{pos}/{total_items}] " if total_items > 1 else ""
+            if item.spec:
+                quality, mode, label = item.spec
                 await execute_download(
                     cli,
                     message.chat.id,
-                    url,
-                    video_id,
+                    item.url,
+                    item.item_id,
                     status_msg,
                     label=label,
                     quality=quality,
                     mode=mode,
+                    item_prefix=item_prefix,
                 )
                 return
 
             work_dir = _make_work_dir("yt_info")
             try:
-                formats_info = await asyncio.to_thread(inspect_video_formats, url, work_dir)
+                formats_info = await asyncio.to_thread(inspect_video_formats, item.url, work_dir)
                 keyboard = build_dynamic_keyboard(formats_info)
                 dur_str = format_duration(formats_info.duration)
                 await status_msg.edit_text(
@@ -548,17 +803,50 @@ def _create_bot_client() -> Client:
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
-        prepared: list[tuple[str, str, Optional[tuple[str, str, str]], Message]] = []
-        for idx, (url, video_id, spec) in enumerate(items, start=1):
+        prepared: list[tuple[BatchItem, Message, int]] = []
+        for idx, item in enumerate(items, start=1):
             prefix = f"[{idx}/{len(items)}] " if len(items) > 1 else ""
-            if spec:
-                _, _, label = spec
+            if item.kind == "playlist":
+                rng_txt = f" (`{item.range_str}`)" if item.range_str else ""
+                status_msg = await message.reply_text(f"🔍 {prefix}**Fetching playlist items{rng_txt}...**")
+            elif item.spec:
+                _, _, label = item.spec
                 status_msg = await message.reply_text(f"⏳ {prefix}Preparing `{label}` download...")
             else:
                 status_msg = await message.reply_text(f"🔍 {prefix}**Checking all available qualities & formats...**")
-            prepared.append((url, video_id, spec, status_msg))
+            prepared.append((item, status_msg, idx))
 
-        await asyncio.gather(*(_handle_item(url, vid, spec, sm) for url, vid, spec, sm in prepared))
+        await asyncio.gather(*(_handle_item(item, sm, len(items), idx) for item, sm, idx in prepared))
+
+    @client.on_callback_query(filters.regex(r"^pl\|"))
+    async def on_playlist_quality_selected(cli: Client, callback_query: CallbackQuery) -> None:
+        parts = (callback_query.data or "").split("|", 3)
+        if len(parts) != 4:
+            await callback_query.answer("Invalid selection.", show_alert=True)
+            return
+
+        _, pl_key, quality, mode = parts
+        saved = PENDING_PLAYLISTS.pop(pl_key, None)
+        if not saved:
+            await callback_query.answer("Playlist session expired. Please resend the link.", show_alert=True)
+            return
+
+        pl_info, range_str = saved
+        res_name = "8K" if quality == "4320" else "4K" if quality == "2160" else "2K" if quality == "1440" else (
+            "MP3" if mode == "mp3" else f"{quality}P"
+        )
+        label = "MP3" if mode == "mp3" else (f"{res_name} WEBM" if mode == "webm" else res_name)
+        await callback_query.answer(f"Starting playlist ({label})...")
+        await execute_playlist_download(
+            cli,
+            callback_query.message.chat.id,
+            pl_info,
+            range_str,
+            callback_query.message,
+            quality=quality,
+            mode=mode,
+            label=label,
+        )
 
     @client.on_callback_query(filters.regex(r"^dl\|"))
     async def on_quality_selected(cli: Client, callback_query: CallbackQuery) -> None:

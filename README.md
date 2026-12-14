@@ -1,41 +1,115 @@
 # YouTube Telegram Downloader Bot (`yt-dlp` + Pyrogram)
 
-FastAPI + Pyrogram Telegram bot powered by `yt-dlp[default]` and Deno, supporting up to **2 GB** Telegram uploads, custom YouTube cookies, and dynamic quality/format/size selection.
+FastAPI + Pyrogram Telegram bot powered by `yt-dlp[default]`, `ffmpeg`, and `deno`, supporting up to **2 GB** Telegram uploads, custom YouTube cookies, **parallel download & upload**, **multi-line batches**, **playlist ranges**, and automatic **streamable MP4** conversion.
 
 ---
 
 ## Features
 
-- **Dynamic Quality & Format Detection:** Automatically inspects each video's available streams (`4320p 8K`, `2160p 4K`, `1440p 2K`, `1080p`, `720p`, `480p`, `360p`, `240p`, `144p`) in **MP4** and **WEBM**, plus **MP3 Audio**, with estimated file sizes on each button.
-- **Quick Flag Mode:** Send `<youtube-url> -q 4k` (or `-q 2k`, `-q 1080p`, `-q 720p`, `-q mp3`) to download directly without buttons.
-- **Large Uploads (up to 2 GB):** Uses Pyrogram MTProto instead of the 50 MB Bot API limit.
-- **Streamable Output & Thumbnails:** Moves MP4 metadata (`-movflags +faststart`), extracts `ffprobe` dimensions/duration, and converts thumbnails (including `.webp`) to Telegram-compatible JPEGs.
-- **YouTube JS Challenge Ready:** Docker image bundles `deno` (`denoland/deno:bin`), `ffmpeg`, and `yt-dlp[default]` (`yt-dlp-ejs`).
-- **Health Endpoint (`GET /`):** Returns `{"status": "awake", "bot_configured": ..., "bot_connected": ..., "cookies": ...}` on port `8080`, with background `FloodWait` retry handling.
+- **Dynamic Quality & Format Detection:** Inspects all available video streams (`4320p 8K`, `2160p 4K`, `1440p 2K`, `1080p`, `720p`, `480p`, `360p`, `240p`, `144p`) in **MP4** and **WEBM**, plus **MP3 Audio**, showing estimated file sizes on buttons.
+- **Always Streamable Video Output (`MP4` + `faststart`):** Any selected video format (including **WEBM / VP9 / VP8**) is automatically remuxed/converted into a faststart `.mp4` (`AAC` audio) and uploaded with `supports_streaming=True` so Telegram always delivers a playable inline video (never a plain document file).
+- **Clean Video Captions:** Uploaded Telegram videos and audio include only **Title**, **Quality** (e.g., `480p`, `1080p`, `4K (2160p)`), and exact **File Size** — without extra link or format clutter.
+- **Parallel Download & Upload Pipeline:** Uses separate download (`MAX_PARALLEL_DOWNLOADS=2`) and upload (`MAX_PARALLEL_UPLOADS=2`) queues with live speed & ETA progress bars, so one batch of videos can upload while the next videos download simultaneously.
+- **Direct Quick Flag Mode (`-q`):** Skip quality buttons using flags like `-q 1080p`, `-q 480p webm`, `-q 1080w`, `-q 4k`, or `-q mp3`.
+- **Multi-Line Batch Processing:** Send multiple YouTube links in one message (one per line) with individual `-q` flags or a single shared `-q` line.
+- **Playlist & Range Support:** Download full playlists or specific index ranges (such as `41-60` or `from 41 to 60`), either interactively with a quality picker or directly with `-q`.
+- **Disk-Backed Storage (`/app/work`):** Downloads, `yt-dlp` temp chunks, FFmpeg faststart intermediates, and `deno`/`yt-dlp` caches write to `/app/work` (`overlay` disk) instead of RAM-backed `/tmp` (`tmpfs`), keeping 512 MB free-tier containers stable.
+- **Health Endpoint (`GET /`):** Reports bot connection state, cookie source, parallel worker limits, and container mount/disk stats on port `8080`, with background `FloodWait` startup retries.
+
+---
+
+## How to Use in Telegram
+
+### 1. Single Video (Interactive Buttons)
+Send any YouTube link (standard, Shorts, Live, or `youtu.be`):
+```text
+https://youtu.be/dQw4w9WgXcQ
+```
+Bot shows all available resolutions (`4K`, `2K`, `1080p`, `720p`, `480p`, ...) in MP4/WEBM + MP3 Audio with estimated sizes. Pick any option and it downloads and uploads as a streamable video.
+
+### 2. Direct Quality Download (`-q`, No Buttons)
+Skip buttons by appending `-q`:
+```text
+https://youtu.be/dQw4w9WgXcQ -q 480p
+https://youtu.be/dQw4w9WgXcQ -q 1080p
+https://youtu.be/dQw4w9WgXcQ -q 4k
+https://youtu.be/dQw4w9WgXcQ -q mp3
+```
+
+### 3. Direct WEBM Stream (Auto-Converted to Streamable MP4)
+Force `yt-dlp` to fetch the WEBM stream directly without buttons (uploaded to Telegram as a streamable MP4 video):
+```text
+https://youtu.be/dQw4w9WgXcQ -q 480p webm
+https://youtu.be/dQw4w9WgXcQ -q 1080p webm
+https://youtu.be/dQw4w9WgXcQ -q 480w
+https://youtu.be/dQw4w9WgXcQ -q 1080w
+https://youtu.be/dQw4w9WgXcQ -q 4k webm
+https://youtu.be/dQw4w9WgXcQ -q webm
+```
+
+### 4. Multi-Line Batch (Multiple Videos in One Message)
+Send multiple links together (one video per line) to process them through the parallel download/upload pipeline:
+
+**Option A — Per-line quality:**
+```text
+https://youtu.be/VIDEO_1 -q 480p webm
+https://youtu.be/VIDEO_2 -q 1080p webm
+https://youtu.be/VIDEO_3 -q 720p
+https://youtu.be/VIDEO_4 -q mp3
+```
+
+**Option B — Shared quality for all lines:**
+```text
+-q 1080p webm
+https://youtu.be/VIDEO_1
+https://youtu.be/VIDEO_2
+https://youtu.be/VIDEO_3
+https://youtu.be/VIDEO_4
+```
+
+### 5. Playlist & Range Downloads (`41-60` / `from 41 to 60`)
+Send a playlist URL (or a `watch?v=...&list=...` link with a range):
+
+**With direct quality & format:**
+```text
+https://www.youtube.com/playlist?list=PLAYLIST_ID 41-60 -q 1080p webm
+https://www.youtube.com/playlist?list=PLAYLIST_ID from 41 to 60 -q 480p
+https://www.youtube.com/playlist?list=PLAYLIST_ID -r 41-60 -q 720p
+https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID 41 to 60 -q 1080w
+```
+
+**Without `-q` (interactive playlist menu):**
+```text
+https://www.youtube.com/playlist?list=PLAYLIST_ID 41-60
+```
+Bot extracts items `41–60` and lets you tap a single button (`4K`, `2K`, `1080p`, `720p`, `480p`, `MP3`) to download and upload that entire range in parallel.
 
 ---
 
 ## Project Structure
 
-- `app.py` — FastAPI server, Pyrogram handlers, progress tracking, and lifecycle startup/reconnect logic
-- `downloader.py` — `yt-dlp` format inspection, per-job cookie materialization, download, FFmpeg faststart, and thumbnail conversion
+- `app.py` — FastAPI health server, Pyrogram handlers, batch/playlist/range parsers, parallel download/upload pipeline, clean captions, and startup retry logic
+- `downloader.py` — `yt-dlp` format & flat playlist inspection, per-job cookie materialization, download hooks, FFmpeg streamable MP4 conversion (`ensure_streamable_mp4`), and thumbnail scaling
 - `main.py` — Uvicorn entrypoint on `0.0.0.0:8080`
-- `Dockerfile` — Python `3.11-slim` + `ffmpeg` + `deno`
+- `Dockerfile` — Python `3.11-slim` + `ffmpeg` + `deno` (`denoland/deno:bin`) with `/app/work` disk directories (`TMPDIR`, `XDG_CACHE_HOME`, `DENO_DIR`)
 - `requirements.txt` — Python dependencies (`fastapi`, `uvicorn`, `pyrogram`, `tgcrypto`, `httpx`, `python-dotenv`, `yt-dlp[default]`)
 
 ---
 
 ## Environment Variables (Set in Host Secrets, NEVER in Git)
 
-| Variable | Purpose |
-| --- | --- |
-| `API_ID` | Telegram API ID |
-| `API_HASH` | Telegram API Hash |
-| `BOT_TOKEN` | Telegram Bot Token |
-| `YT_COOKIES_GZ_B64` | Gzip + Base64-encoded Netscape `cookie.txt` (recommended for 4KB env limits) |
-| `YT_COOKIES_B64` | Base64-encoded `cookie.txt` (optional alternative) |
-| `YT_COOKIES` | Raw Netscape cookie text (optional alternative) |
-| `COOKIES_FILE` | Path to a local cookie file (optional alternative) |
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `API_ID` | Yes | Telegram API ID |
+| `API_HASH` | Yes | Telegram API Hash |
+| `BOT_TOKEN` | Yes | Telegram Bot Token |
+| `YT_COOKIES_GZ_B64` | Recommended | Gzip + Base64-encoded Netscape `cookie.txt` (compact for 4KB env limits) |
+| `YT_COOKIES_B64` | Optional | Base64-encoded `cookie.txt` |
+| `YT_COOKIES` | Optional | Raw Netscape cookie text |
+| `COOKIES_FILE` | Optional | Path to a local cookie file |
+| `MAX_PARALLEL_DOWNLOADS` | Optional | Concurrent `yt-dlp` downloads (default: `2`) |
+| `MAX_PARALLEL_UPLOADS` | Optional | Concurrent Telegram uploads (default: `2`) |
+| `WORK_DIR` | Optional | Disk workspace directory (default: `./work` -> `/app/work` in Docker) |
 
 ---
 

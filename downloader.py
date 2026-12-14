@@ -52,6 +52,25 @@ class VideoFormatsInfo:
 
 
 @dataclass
+class PlaylistEntry:
+    """Represents one video item extracted from a YouTube playlist."""
+
+    index: int
+    video_id: str
+    url: str
+    title: str
+
+
+@dataclass
+class PlaylistInfo:
+    """Metadata and ordered entries extracted for a YouTube playlist/range."""
+
+    playlist_id: str
+    title: str
+    entries: list[PlaylistEntry]
+
+
+@dataclass
 class DownloadResult:
     """Metadata and paths produced by a yt-dlp download job."""
 
@@ -70,6 +89,19 @@ def extract_video_id(text: str) -> Optional[str]:
         return None
     match = re.search(r"(?:v=|youtu\.be\/|\/(?:shorts|live|embed|v)\/)([0-9A-Za-z_-]{11})", text)
     return match.group(1) if match else None
+
+
+def extract_playlist_id(text: str) -> Optional[str]:
+    """Extract a YouTube playlist ID from a URL's list=... query parameter."""
+    if not text:
+        return None
+    match = re.search(r"[?&]list=([0-9A-Za-z_-]+)", text)
+    return match.group(1) if match else None
+
+
+def canonical_playlist_url(playlist_id: str) -> str:
+    """Build a canonical YouTube playlist URL from a playlist ID."""
+    return f"https://www.youtube.com/playlist?list={playlist_id}"
 
 
 def _read_cookie_text() -> tuple[str, Optional[str]]:
@@ -287,6 +319,61 @@ def inspect_video_formats(url: str, work_dir: str) -> VideoFormatsInfo:
         options=options,
         mp3_bytes=mp3_bytes,
     )
+
+
+def inspect_playlist_entries(
+    url: str,
+    playlist_items: Optional[str],
+    work_dir: str,
+) -> PlaylistInfo:
+    """Extract flat entries for a playlist (optionally sliced by 1-based playlist_items like '41-60')."""
+    os.makedirs(work_dir, exist_ok=True)
+    cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
+    opts = _base_ydl_opts(cookie_path)
+    opts.update({
+        "noplaylist": False,
+        "extract_flat": "in_playlist",
+        "ignoreerrors": True,
+    })
+    if playlist_items:
+        opts["playlist_items"] = playlist_items
+
+    with EXTRACT_LOCK:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+
+    info = info or {}
+    start_hint = 1
+    if playlist_items:
+        first_num = re.match(r"(\d+)", playlist_items.strip())
+        if first_num:
+            start_hint = int(first_num.group(1))
+
+    entries: list[PlaylistEntry] = []
+    raw_entries = info.get("entries") or []
+    for offset, entry in enumerate(raw_entries):
+        if not entry:
+            continue
+        vid = str(entry.get("id") or extract_video_id(str(entry.get("url") or "")) or "").strip()
+        if not vid or len(vid) != 11:
+            continue
+        title = str(entry.get("title") or f"Video {vid}").strip()
+        if title in ("[Private video]", "[Deleted video]") and not entry.get("duration"):
+            continue
+        raw_idx = entry.get("playlist_index")
+        idx = int(raw_idx) if raw_idx else (start_hint + offset)
+        entries.append(
+            PlaylistEntry(
+                index=idx,
+                video_id=vid,
+                url=f"https://www.youtube.com/watch?v={vid}",
+                title=title,
+            )
+        )
+
+    pid = str(info.get("id") or extract_playlist_id(url) or "")
+    ptitle = str(info.get("title") or "YouTube Playlist").strip()
+    return PlaylistInfo(playlist_id=pid, title=ptitle, entries=entries)
 
 
 def get_video_metadata(filepath: str) -> tuple[int, int, int]:
