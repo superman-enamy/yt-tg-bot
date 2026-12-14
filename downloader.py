@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -17,6 +18,8 @@ import httpx
 import yt_dlp
 
 DEFAULT_LOCAL_COOKIE_PATH = "/storage/emulated/0/Download/cookie.txt"
+FFMPEG_LOCK = threading.Lock()
+EXTRACT_LOCK = threading.Lock()
 
 RES_LABELS = {
     4320: "4320p 8K",
@@ -206,8 +209,9 @@ def inspect_video_formats(url: str, work_dir: str) -> VideoFormatsInfo:
     cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
     opts = _base_ydl_opts(cookie_path)
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    with EXTRACT_LOCK:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
 
     duration = int(info.get("duration") or 0)
     formats = info.get("formats") or []
@@ -238,8 +242,8 @@ def inspect_video_formats(url: str, work_dir: str) -> VideoFormatsInfo:
         res = _resolution_bucket(fmt)
         if res < 144:
             continue
-        # Only offer webm button if webm audio exists (or stream already has audio) so muxing works cleanly
-        if ext == "webm" and fmt.get("acodec") in (None, "none") and best_webm_audio is None:
+        # Offer webm button if any compatible audio (webm or m4a) exists, or stream already includes audio
+        if ext == "webm" and fmt.get("acodec") in (None, "none") and best_webm_audio is None and best_m4a is None:
             continue
 
         key = (res, ext)
@@ -313,24 +317,89 @@ def get_video_metadata(filepath: str) -> tuple[int, int, int]:
         return 0, 0, 0
 
 
-def ensure_faststart(filepath: str) -> str:
-    """Move MOOV atom to start of MP4 so Telegram streaming and seeking work smoothly."""
-    if not filepath.lower().endswith(".mp4"):
-        return filepath
-    fixed_path = f"{filepath[:-4]}_faststart.mp4"
+def get_stream_codecs(filepath: str) -> tuple[str, str]:
+    """Return lowercased (video_codec, audio_codec) for the first video/audio streams."""
     try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", filepath, "-c", "copy", "-movflags", "+faststart", fixed_path],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        os.remove(filepath)
-        return fixed_path
+        cmd = [
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            filepath,
+        ]
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        data = json.loads(result.stdout or "{}")
+        vcodec = ""
+        acodec = ""
+        for stream in data.get("streams", []):
+            ctype = stream.get("codec_type")
+            cname = str(stream.get("codec_name") or "").lower()
+            if ctype == "video" and not vcodec:
+                vcodec = cname
+            elif ctype == "audio" and not acodec:
+                acodec = cname
+        return vcodec, acodec
     except Exception:
-        if os.path.exists(fixed_path):
-            os.remove(fixed_path)
-        return filepath
+        return "", ""
+
+
+def ensure_streamable_mp4(filepath: str) -> str:
+    """Ensure any downloaded video is a faststart .mp4 container so Telegram always streams it as Video."""
+    work_dir = os.path.dirname(filepath)
+    out_path = os.path.join(work_dir, "media_streamable.mp4")
+    if os.path.abspath(filepath) == os.path.abspath(out_path):
+        out_path = os.path.join(work_dir, "media_streamable_out.mp4")
+
+    _, acodec = get_stream_codecs(filepath)
+    mp4_compatible_audio = {"", "aac", "mp3", "alac"}
+    audio_args = ["-c:a", "copy"] if acodec in mp4_compatible_audio else ["-c:a", "aac", "-b:a", "192k"]
+
+    with FFMPEG_LOCK:
+        # Attempt 1: Fast lossless video copy + compatible audio + MOOV faststart into .mp4
+        remux_cmd = [
+            "ffmpeg", "-y", "-i", filepath,
+            "-map", "0:v:0?", "-map", "0:a:0?",
+            "-c:v", "copy", *audio_args,
+            "-movflags", "+faststart",
+            out_path,
+        ]
+        try:
+            res = subprocess.run(remux_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if res.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+                return out_path
+        except Exception:
+            pass
+
+        if os.path.exists(out_path):
+            os.remove(out_path)
+
+        # Attempt 2: Transcode fallback (e.g., VP8/Theora that MP4 container cannot copy directly)
+        transcode_cmd = [
+            "ffmpeg", "-y", "-i", filepath,
+            "-map", "0:v:0?", "-map", "0:a:0?",
+            "-threads", "1",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            out_path,
+        ]
+        try:
+            res = subprocess.run(transcode_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if res.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+                return out_path
+        except Exception:
+            pass
+
+        if os.path.exists(out_path):
+            os.remove(out_path)
+
+    return filepath
 
 
 def download_thumbnail(video_id: Optional[str], thumb_url: Optional[str], work_dir: str) -> Optional[str]:
@@ -450,11 +519,12 @@ def download_media(
             ydl_opts["format"] = format_id
             ydl_opts["merge_output_format"] = "mp4"
         elif mode == "webmm":
+            # Progressive webm includes audio; ensure_streamable_mp4 remuxes it into streamable .mp4
             ydl_opts["format"] = format_id
-            ydl_opts["merge_output_format"] = "webm"
         elif mode == "webm":
-            ydl_opts["format"] = f"{format_id}+bestaudio[ext=webm]/{format_id}+bestaudio/{format_id}"
-            ydl_opts["merge_output_format"] = "webm"
+            # Prefer m4a audio when available so vp9+aac merges directly into .mp4 without audio transcode
+            ydl_opts["format"] = f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}"
+            ydl_opts["merge_output_format"] = "mp4"
         else:
             ydl_opts["format"] = f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}"
             ydl_opts["merge_output_format"] = "mp4"
@@ -468,8 +538,8 @@ def download_media(
         info = ydl.extract_info(url, download=True)
 
     filepath = _find_downloaded_file(info, work_dir, is_audio)
-    if not is_audio and filepath.lower().endswith(".mp4"):
-        filepath = ensure_faststart(filepath)
+    if not is_audio:
+        filepath = ensure_streamable_mp4(filepath)
 
     raw_title = str(info.get("title") or "YouTube Video").strip()
     duration, width, height = get_video_metadata(filepath)

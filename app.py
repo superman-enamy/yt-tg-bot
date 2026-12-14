@@ -70,7 +70,17 @@ QUALITY_ALIASES = {
 app = FastAPI()
 bot: Optional[Client] = None
 bot_start_task: Optional[asyncio.Task] = None
-download_semaphore = asyncio.Semaphore(1)
+MAX_PARALLEL_DOWNLOADS = max(1, int(os.environ.get("MAX_PARALLEL_DOWNLOADS", "2")))
+MAX_PARALLEL_UPLOADS = max(1, int(os.environ.get("MAX_PARALLEL_UPLOADS", "2")))
+download_semaphore = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
+upload_semaphore = asyncio.Semaphore(MAX_PARALLEL_UPLOADS)
+
+
+def _safe_video_filename(title: str) -> str:
+    """Build a Telegram-friendly .mp4 filename from a video title."""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", title or "").strip(" .")
+    cleaned = re.sub(r"\s+", " ", cleaned)[:80].strip(" .")
+    return f"{cleaned or 'video'}.mp4"
 
 
 def _make_work_dir(prefix: str) -> str:
@@ -219,7 +229,7 @@ async def _stream_download_progress(
     while not stop_event.is_set():
         await flush_dl()
         with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+            await asyncio.wait_for(stop_event.wait(), timeout=2.5)
 
 
 async def execute_download(
@@ -233,7 +243,7 @@ async def execute_download(
     format_id: Optional[str] = None,
     mode: str = "mp4",
 ) -> None:
-    """Download media via yt-dlp on disk and upload it to Telegram."""
+    """Download media via yt-dlp on disk and upload it in parallel as streamable video/audio."""
     work_dir = _make_work_dir("yt")
     dl_state: dict = {}
 
@@ -241,6 +251,9 @@ async def execute_download(
         dl_state.update(stats)
 
     try:
+        if download_semaphore.locked():
+            await _safe_edit(status_msg, f"⏳ **Queued for download ({label})...**")
+
         async with download_semaphore:
             await _safe_edit(status_msg, f"⏳ **Starting download ({label})...**")
             stop_dl = asyncio.Event()
@@ -260,27 +273,40 @@ async def execute_download(
                 stop_dl.set()
                 await dl_task
 
-            file_size = os.path.getsize(result.filepath)
-            if file_size > MAX_TELEGRAM_UPLOAD_BYTES:
-                await _safe_edit(
-                    status_msg,
-                    f"❌ File is `{format_bytes(file_size)}`, which exceeds Telegram's 2 GB limit. "
-                    "Please pick a smaller quality or format.",
-                )
-                return
+        file_size = os.path.getsize(result.filepath)
+        if file_size > MAX_TELEGRAM_UPLOAD_BYTES:
+            await _safe_edit(
+                status_msg,
+                f"❌ File is `{format_bytes(file_size)}`, which exceeds Telegram's 2 GB limit. "
+                "Please pick a smaller quality or format.",
+            )
+            return
 
+        if upload_semaphore.locked():
+            await _safe_edit(status_msg, f"⏳ **Queued for upload ({label})...**\n{result.title}")
+
+        async with upload_semaphore:
             last_upload_time = [time.time()]
+            upload_started_at = time.monotonic()
 
             async def upload_progress(current: int, total: int) -> None:
                 now = time.time()
-                if now - last_upload_time[0] < 2.5:
+                if now - last_upload_time[0] < 2.5 and current < total:
                     return
                 pct = (current / total) * 100.0 if total > 0 else 0.0
+                elapsed = max(0.001, time.monotonic() - upload_started_at)
+                speed = current / elapsed
+                eta = int((total - current) / speed) if (total > current and speed > 0) else 0
+                meta_parts = [f"{format_bytes(current)} / {format_bytes(total)}"]
+                if speed > 0:
+                    meta_parts.append(f"{format_bytes(speed)}/s")
+                if eta > 0:
+                    meta_parts.append(f"ETA {eta}s")
                 text = (
                     f"📤 **Uploading ({label}) to Telegram...**\n"
                     f"{result.title}\n"
                     f"{generate_progress_bar(pct)}\n"
-                    f"{format_bytes(current)} / {format_bytes(total)}"
+                    + " · ".join(meta_parts)
                 )
                 last_upload_time[0] = now
                 await _safe_edit(status_msg, text)
@@ -304,8 +330,9 @@ async def execute_download(
                 video_kwargs: dict = {
                     "chat_id": chat_id,
                     "video": result.filepath,
+                    "file_name": _safe_video_filename(result.title),
                     "caption": f"🎬 **{result.title}**\n\n🔗 {url}",
-                    "supports_streaming": result.filepath.lower().endswith(".mp4"),
+                    "supports_streaming": True,
                     "progress": upload_progress,
                 }
                 if result.duration > 0:
@@ -318,8 +345,8 @@ async def execute_download(
                     video_kwargs["thumb"] = result.thumb_path
                 await client.send_video(**video_kwargs)
 
-            with contextlib.suppress(Exception):
-                await status_msg.delete()
+        with contextlib.suppress(Exception):
+            await status_msg.delete()
 
     except Exception as exc:
         err_text = str(exc)
@@ -331,13 +358,14 @@ async def execute_download(
 
 
 def _create_bot_client() -> Client:
-    """Create and configure the Pyrogram Client with all message and callback handlers."""
+    """Create and configure the Pyrogram Client with parallel uploads and all handlers."""
     client = Client(
         "my_bot",
         api_id=int(API_ID),
         api_hash=API_HASH,
         bot_token=BOT_TOKEN,
         in_memory=True,
+        max_concurrent_transmissions=MAX_PARALLEL_UPLOADS,
     )
 
     @client.on_message(filters.command("start"))
@@ -346,7 +374,9 @@ def _create_bot_client() -> Client:
         await message.reply_text(
             "👋 **YouTube Downloader Bot (yt-dlp)**\n\n"
             "Send any YouTube link and I'll check all available qualities (**up to 4K/8K**), "
-            "formats (**MP4 / WEBM / MP3**), and sizes for you to choose.\n\n"
+            "formats (**MP4 / WEBM / MP3**), and sizes.\n"
+            "⚡ Supports **parallel downloads & uploads**, and converts any video format (including WEBM) "
+            "into **streamable MP4 video**.\n\n"
             "Quick command: `https://youtu.be/... -q 4k` / `-q 1080p` / `-q mp3`\n"
             f"🍪 Cookies: `{cookie_state}`"
         )
@@ -525,5 +555,9 @@ async def ping() -> dict:
         "bot_configured": configured,
         "bot_connected": connected,
         "cookies": get_cookie_source_label(),
+        "parallel": {
+            "max_downloads": MAX_PARALLEL_DOWNLOADS,
+            "max_uploads": MAX_PARALLEL_UPLOADS,
+        },
         "storage": _get_storage_debug(),
     }
