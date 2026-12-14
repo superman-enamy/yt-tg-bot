@@ -633,25 +633,40 @@ def download_media(
         if not progress_cb:
             return
         status = d.get("status")
+        hook_title = str((d.get("info_dict") or {}).get("title") or "").strip()
         if status == "downloading":
-            progress_cb({
+            payload = {
                 "stage": "downloading",
                 "downloaded": int(d.get("downloaded_bytes") or 0),
                 "total": int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0),
                 "speed": float(d.get("speed") or 0.0),
                 "eta": int(d.get("eta") or 0),
-            })
+            }
+            if hook_title:
+                payload["title"] = hook_title
+            progress_cb(payload)
         elif status == "finished":
-            progress_cb({
+            payload = {
                 "stage": "processing",
                 "downloaded": int(d.get("downloaded_bytes") or 0),
                 "total": int(d.get("total_bytes") or 0),
                 "speed": 0.0,
                 "eta": 0,
-            })
+            }
+            if hook_title:
+                payload["title"] = hook_title
+            progress_cb(payload)
 
     def pp_hook(d: dict) -> None:
         _check_cancelled(cancel_event)
+        if not progress_cb:
+            return
+        hook_title = str((d.get("info_dict") or {}).get("title") or "").strip()
+        if d.get("status") == "started":
+            payload: dict = {"stage": "processing"}
+            if hook_title:
+                payload["title"] = hook_title
+            progress_cb(payload)
 
     ydl_opts = _base_ydl_opts(cookie_path)
     ydl_opts.update({

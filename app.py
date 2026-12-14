@@ -151,18 +151,32 @@ class JobControl:
         ACTIVE_JOBS.pop(self.job_id, None)
 
 
+def _format_job_context(title: str = "", url: str = "", icon: str = "🎬") -> str:
+    """Format title + source link on one compact line by hyperlinking the title."""
+    clean_title = re.sub(r"[\r\n\t]+", " ", title or "").strip()[:160]
+    safe_label = clean_title.replace("[", "(").replace("]", ")").replace("`", "'")
+    clean_url = (url or "").strip().replace(")", "%29")
+    if safe_label and clean_url:
+        return f"{icon} [{safe_label}]({clean_url})"
+    if safe_label:
+        return f"{icon} {safe_label}"
+    if clean_url:
+        return f"🔗 {clean_url}"
+    return ""
+
+
 def _format_cancel_notice(
     header: str,
     title: str = "",
     url: str = "",
     footer: str = "🧹 Temp files cleaned.",
+    icon: str = "🎬",
 ) -> str:
-    """Format a clear cancellation message showing which video/playlist link was stopped."""
+    """Format a clear cancellation message showing the hyperlinked title/link that was stopped."""
     lines = [header]
-    if title:
-        lines.append(f"🎬 {title.strip()[:160]}")
-    if url:
-        lines.append(f"🔗 {url}")
+    ctx = _format_job_context(title=title, url=url, icon=icon)
+    if ctx:
+        lines.append(ctx)
     if footer:
         lines.append(footer)
     return "\n".join(lines)
@@ -540,7 +554,7 @@ async def _safe_edit(
     attempts = 3 if retry_on_flood else 1
     for attempt in range(attempts):
         try:
-            await status_msg.edit_text(text, reply_markup=reply_markup)
+            await status_msg.edit_text(text, disable_web_page_preview=True, reply_markup=reply_markup)
             return
         except MessageNotModified:
             return
@@ -560,7 +574,7 @@ async def _safe_reply(
     """Reply to a Telegram message while tolerating FloodWait."""
     for _ in range(3):
         try:
-            return await message.reply_text(text, reply_markup=reply_markup)
+            return await message.reply_text(text, disable_web_page_preview=True, reply_markup=reply_markup)
         except FloodWait as fw:
             await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
         except Exception:
@@ -577,7 +591,7 @@ async def _safe_send_message(
     """Send a Telegram status message, tolerating FloodWait."""
     for _ in range(3):
         try:
-            return await client.send_message(chat_id, text, reply_markup=reply_markup)
+            return await client.send_message(chat_id, text, disable_web_page_preview=True, reply_markup=reply_markup)
         except FloodWait as fw:
             await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
         except Exception:
@@ -618,14 +632,15 @@ async def _stream_download_progress(
     dl_state: dict,
     stop_event: asyncio.Event,
     label: str,
+    job: JobControl,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> None:
-    """Flush latest yt-dlp download stats cleanly every 2.5s while keeping Cancel button intact."""
+    """Flush latest yt-dlp download stats with title & link every 2.5s while keeping Cancel button intact."""
     last_text = ""
 
     async def flush_dl() -> None:
         nonlocal last_text
-        if stop_event.is_set():
+        if stop_event.is_set() or job.is_cancelled():
             return
         stage = dl_state.get("stage")
         if not stage:
@@ -634,9 +649,11 @@ async def _stream_download_progress(
         total = dl_state.get("total", 0)
         speed = dl_state.get("speed", 0.0)
         eta = dl_state.get("eta", 0)
+        ctx = _format_job_context(job.target_title or str(dl_state.get("title") or ""), job.target_url)
+        ctx_block = f"{ctx}\n" if ctx else ""
 
         if stage == "processing":
-            text = f"🔧 **Processing / converting ({label})...**"
+            text = f"🔧 **Processing / converting ({label})...**\n{ctx}".rstrip()
         elif total > 0:
             pct = (downloaded / total) * 100.0
             meta_parts = [f"{format_bytes(downloaded)} / {format_bytes(total)}"]
@@ -646,6 +663,7 @@ async def _stream_download_progress(
                 meta_parts.append(f"ETA {eta}s")
             text = (
                 f"📥 **Downloading ({label})...**\n"
+                f"{ctx_block}"
                 f"{generate_progress_bar(pct)}\n"
                 + " · ".join(meta_parts)
             )
@@ -653,6 +671,7 @@ async def _stream_download_progress(
             speed_txt = f" · {format_bytes(speed)}/s" if speed > 0 else ""
             text = (
                 f"📥 **Downloading ({label})...**\n"
+                f"{ctx_block}"
                 f"Downloaded: {format_bytes(downloaded)}{speed_txt}"
             )
 
@@ -729,13 +748,24 @@ async def execute_download(
 
     def progress_cb(stats: dict) -> None:
         dl_state.update(stats)
+        t = str(stats.get("title") or "").strip()
+        if t and not job.target_title:
+            job.target_title = t
+
+    def status_header() -> str:
+        return _format_job_context(job.target_title, job.target_url or url)
 
     try:
         if job.is_cancelled():
             raise JobCancelledError("Cancelled by user.")
 
         if status_msg is not None and (disk_slots.locked() or download_semaphore.locked()):
-            await _safe_edit(status_msg, f"⏳ **Queued for download ({display_label})...**", reply_markup=cancel_markup)
+            ctx = status_header()
+            await _safe_edit(
+                status_msg,
+                f"⏳ **Queued for download ({display_label})...**" + (f"\n{ctx}" if ctx else ""),
+                reply_markup=cancel_markup,
+            )
 
         if not await _acquire_or_cancel(disk_slots, job.cancel_async):
             raise JobCancelledError("Cancelled by user.")
@@ -746,23 +776,32 @@ async def execute_download(
 
             try:
                 work_dir = _make_work_dir("yt")
+                ctx = status_header()
+                start_text = f"⏳ **Starting download ({display_label})...**" + (f"\n{ctx}" if ctx else "")
                 if status_msg is None:
                     status_msg = await _safe_send_message(
                         client,
                         chat_id,
-                        f"⏳ **Starting download ({display_label})...**",
+                        start_text,
                         reply_markup=cancel_markup,
                     )
                 else:
                     await _safe_edit(
                         status_msg,
-                        f"⏳ **Starting download ({display_label})...**",
+                        start_text,
                         reply_markup=cancel_markup,
                     )
 
                 stop_dl = asyncio.Event()
                 dl_task = asyncio.create_task(
-                    _stream_download_progress(status_msg, dl_state, stop_dl, display_label, reply_markup=cancel_markup)
+                    _stream_download_progress(
+                        status_msg,
+                        dl_state,
+                        stop_dl,
+                        display_label,
+                        job=job,
+                        reply_markup=cancel_markup,
+                    )
                 )
                 try:
                     result = await asyncio.to_thread(
@@ -798,9 +837,10 @@ async def execute_download(
                 return "failed"
 
             if upload_semaphore.locked():
+                ctx = status_header()
                 await _safe_edit(
                     status_msg,
-                    f"⏳ **Queued for upload ({display_label})...**\n{result.title}",
+                    f"⏳ **Queued for upload ({display_label})...**\n{ctx}",
                     reply_markup=cancel_markup,
                 )
 
@@ -827,9 +867,10 @@ async def execute_download(
                         meta_parts.append(f"{format_bytes(speed)}/s")
                     if eta > 0:
                         meta_parts.append(f"ETA {eta}s")
+                    ctx = status_header()
                     text = (
                         f"📤 **Uploading ({display_label}) to Telegram...**\n"
-                        f"{result.title}\n"
+                        f"{ctx}\n"
                         f"{generate_progress_bar(pct)}\n"
                         + " · ".join(meta_parts)
                     )
@@ -838,7 +879,7 @@ async def execute_download(
 
                 await _safe_edit(
                     status_msg,
-                    f"📤 **Uploading ({display_label}) to Telegram...**\n{result.title}",
+                    f"📤 **Uploading ({display_label}) to Telegram...**\n{status_header()}",
                     reply_markup=cancel_markup,
                 )
 
@@ -962,9 +1003,10 @@ async def execute_playlist_download(
     range_label = range_str or f"1-{len(entries)}"
     pl_cancel_markup = _build_playlist_cancel_markup(pl_job)
 
+    pl_header = _format_job_context(playlist_info.title, effective_url, icon="📑")
     await _safe_edit(
         summary_msg,
-        f"📑 **{playlist_info.title}**\n"
+        f"{pl_header}\n"
         f"🎯 Range: `{range_label}` · Total: `{len(entries)}` videos · `{label}`\n"
         "⚡ Starting parallel download & upload pipeline...",
         reply_markup=pl_cancel_markup,
@@ -994,11 +1036,9 @@ async def execute_playlist_download(
         fail_count = len(results) - ok_count - cancel_count
 
         if pl_job.is_cancelled():
-            link_line = f"🔗 {effective_url}\n" if effective_url else ""
             summary_text = (
                 f"🛑 **Playlist Cancelled**\n"
-                f"📑 {playlist_info.title}\n"
-                f"{link_line}"
+                f"{pl_header}\n"
                 f"🎯 Range: `{range_label}` · `{label}`\n"
                 f"✅ Uploaded: `{ok_count}` · 🧹 Stopped & cleaned: `{cancel_count}`"
                 + (f" · ❌ Failed: `{fail_count}`" if fail_count else "")
@@ -1018,7 +1058,7 @@ async def execute_playlist_download(
 
         await _safe_edit(
             summary_msg,
-            f"📑 **{playlist_info.title}**\n"
+            f"{pl_header}\n"
             f"🎯 Range: `{range_label}` · `{label}`\n"
             f"{status_line}",
             reply_markup=None,
@@ -1164,7 +1204,7 @@ def _create_bot_client() -> Client:
                 range_label = item.range_str or f"1-{len(pl_info.entries)}"
                 await _safe_edit(
                     status_msg,
-                    f"📑 **{pl_info.title}**\n"
+                    f"{_format_job_context(pl_info.title, item.url, icon='📑')}\n"
                     f"🎯 Range: `{range_label}` · Found `{len(pl_info.entries)}` videos\n\n"
                     "Choose quality & format for all selected videos:",
                     reply_markup=build_playlist_keyboard(pl_key),
@@ -1208,7 +1248,7 @@ def _create_bot_client() -> Client:
                 dur_str = format_duration(formats_info.duration)
                 await _safe_edit(
                     status_msg,
-                    f"🎬 **{formats_info.title}**\n"
+                    f"{_format_job_context(formats_info.title, item.url, icon='🎬')}\n"
                     f"⏱ Duration: `{dur_str}`\n\n"
                     "Choose quality & format:",
                     reply_markup=keyboard,
@@ -1246,20 +1286,20 @@ def _create_bot_client() -> Client:
                     rng_txt = f" (`{item.range_str}`)" if item.range_str else ""
                     status_msg = await _safe_reply(
                         message,
-                        f"🔍 {prefix}**Fetching playlist items{rng_txt}...**",
+                        f"🔍 {prefix}**Fetching playlist items{rng_txt}...**\n🔗 {item.url}",
                         reply_markup=markup,
                     )
                 elif item.spec:
                     _, _, label = item.spec
                     status_msg = await _safe_reply(
                         message,
-                        f"⏳ {prefix}Preparing `{label}` download...",
+                        f"⏳ {prefix}Preparing `{label}` download...\n🔗 {item.url}",
                         reply_markup=markup,
                     )
                 else:
                     status_msg = await _safe_reply(
                         message,
-                        f"🔍 {prefix}**Checking all available qualities & formats...**",
+                        f"🔍 {prefix}**Checking all available qualities & formats...**\n🔗 {item.url}",
                         reply_markup=markup,
                     )
                 prepared.append((item, status_msg, job, idx))
@@ -1287,6 +1327,7 @@ def _create_bot_client() -> Client:
                 title=job.target_title,
                 url=job.target_url,
                 footer="🧹 Stopping & cleaning files...",
+                icon="📑" if job.child_jobs else "🎬",
             ),
             reply_markup=None,
         )
@@ -1370,8 +1411,10 @@ def _create_bot_client() -> Client:
 
         job = JobControl.create(target_url=url, target_title=title)
         await callback_query.answer(f"Starting {display_ext}...")
+        ctx = _format_job_context(title, url)
         status_msg = await callback_query.message.edit_text(
-            f"⏳ Preparing `{label}` download...",
+            f"⏳ Preparing `{label}` download...\n{ctx}",
+            disable_web_page_preview=True,
             reply_markup=_build_cancel_markup(job),
         )
         _spawn_task(
