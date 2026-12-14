@@ -80,8 +80,11 @@ bot: Optional[Client] = None
 bot_start_task: Optional[asyncio.Task] = None
 MAX_PARALLEL_DOWNLOADS = max(1, int(os.environ.get("MAX_PARALLEL_DOWNLOADS", "2")))
 MAX_PARALLEL_UPLOADS = max(1, int(os.environ.get("MAX_PARALLEL_UPLOADS", "2")))
+MAX_BUFFERED_DISK_JOBS = MAX_PARALLEL_DOWNLOADS + MAX_PARALLEL_UPLOADS
 download_semaphore = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
 upload_semaphore = asyncio.Semaphore(MAX_PARALLEL_UPLOADS)
+disk_slots = asyncio.Semaphore(MAX_BUFFERED_DISK_JOBS)
+BACKGROUND_TASKS: set[asyncio.Task] = set()
 PENDING_PLAYLISTS: dict[str, tuple[PlaylistInfo, Optional[str], str]] = {}
 PLAYLIST_QUALITY_CHOICES: list[tuple[str, str, str]] = [
     ("2160", "mp4", "4K"),
@@ -509,22 +512,60 @@ def _build_playlist_cancel_markup(pl_job: JobControl) -> InlineKeyboardMarkup:
     ]])
 
 
+def _spawn_task(coro) -> asyncio.Task:
+    """Run a handler job asynchronously so Pyrogram's update workers stay non-blocking for unlimited queuing."""
+    task = asyncio.create_task(coro)
+    BACKGROUND_TASKS.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        BACKGROUND_TASKS.discard(t)
+        with contextlib.suppress(asyncio.CancelledError):
+            exc = t.exception()
+            if exc is not None:
+                print(f"Background task error: {exc}")
+
+    task.add_done_callback(_done)
+    return task
+
+
 async def _safe_edit(
     status_msg: Optional[Message],
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
+    retry_on_flood: bool = False,
 ) -> None:
     """Edit a Telegram status message while tolerating duplicate text and FloodWait."""
     if status_msg is None:
         return
-    try:
-        await status_msg.edit_text(text, reply_markup=reply_markup)
-    except MessageNotModified:
-        pass
-    except FloodWait as fw:
-        await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
-    except Exception:
-        pass
+    attempts = 3 if retry_on_flood else 1
+    for attempt in range(attempts):
+        try:
+            await status_msg.edit_text(text, reply_markup=reply_markup)
+            return
+        except MessageNotModified:
+            return
+        except FloodWait as fw:
+            await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
+            if attempt + 1 >= attempts:
+                return
+        except Exception:
+            return
+
+
+async def _safe_reply(
+    message: Message,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> Optional[Message]:
+    """Reply to a Telegram message while tolerating FloodWait."""
+    for _ in range(3):
+        try:
+            return await message.reply_text(text, reply_markup=reply_markup)
+        except FloodWait as fw:
+            await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
+        except Exception:
+            return None
+    return None
 
 
 async def _safe_send_message(
@@ -534,7 +575,7 @@ async def _safe_send_message(
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> Optional[Message]:
     """Send a Telegram status message, tolerating FloodWait."""
-    for _ in range(2):
+    for _ in range(3):
         try:
             return await client.send_message(chat_id, text, reply_markup=reply_markup)
         except FloodWait as fw:
@@ -681,7 +722,7 @@ async def execute_download(
     elif not job.target_url:
         job.target_url = url
 
-    work_dir = _make_work_dir("yt")
+    work_dir: Optional[str] = None
     dl_state: dict = {}
     display_label = f"{item_prefix}{label}"
     cancel_markup = _build_cancel_markup(job)
@@ -693,144 +734,152 @@ async def execute_download(
         if job.is_cancelled():
             raise JobCancelledError("Cancelled by user.")
 
-        if status_msg is not None and download_semaphore.locked():
+        if status_msg is not None and (disk_slots.locked() or download_semaphore.locked()):
             await _safe_edit(status_msg, f"⏳ **Queued for download ({display_label})...**", reply_markup=cancel_markup)
 
-        if not await _acquire_or_cancel(download_semaphore, job.cancel_async):
+        if not await _acquire_or_cancel(disk_slots, job.cancel_async):
             raise JobCancelledError("Cancelled by user.")
 
         try:
-            if status_msg is None:
-                status_msg = await _safe_send_message(
-                    client,
-                    chat_id,
-                    f"⏳ **Starting download ({display_label})...**",
-                    reply_markup=cancel_markup,
+            if not await _acquire_or_cancel(download_semaphore, job.cancel_async):
+                raise JobCancelledError("Cancelled by user.")
+
+            try:
+                work_dir = _make_work_dir("yt")
+                if status_msg is None:
+                    status_msg = await _safe_send_message(
+                        client,
+                        chat_id,
+                        f"⏳ **Starting download ({display_label})...**",
+                        reply_markup=cancel_markup,
+                    )
+                else:
+                    await _safe_edit(
+                        status_msg,
+                        f"⏳ **Starting download ({display_label})...**",
+                        reply_markup=cancel_markup,
+                    )
+
+                stop_dl = asyncio.Event()
+                dl_task = asyncio.create_task(
+                    _stream_download_progress(status_msg, dl_state, stop_dl, display_label, reply_markup=cancel_markup)
                 )
-            else:
+                try:
+                    result = await asyncio.to_thread(
+                        download_media,
+                        url,
+                        video_id,
+                        work_dir,
+                        quality,
+                        format_id,
+                        mode,
+                        progress_cb,
+                        job.cancel_thread,
+                    )
+                finally:
+                    stop_dl.set()
+                    await dl_task
+            finally:
+                download_semaphore.release()
+
+            if job.is_cancelled():
+                raise JobCancelledError("Cancelled by user.")
+
+            if result.title and not job.target_title:
+                job.target_title = result.title
+            file_size = os.path.getsize(result.filepath)
+            if file_size > MAX_TELEGRAM_UPLOAD_BYTES:
                 await _safe_edit(
                     status_msg,
-                    f"⏳ **Starting download ({display_label})...**",
+                    f"❌ `{display_label}` file is `{format_bytes(file_size)}`, which exceeds Telegram's 2 GB limit. "
+                    "Please pick a smaller quality or format.",
+                    retry_on_flood=True,
+                )
+                return "failed"
+
+            if upload_semaphore.locked():
+                await _safe_edit(
+                    status_msg,
+                    f"⏳ **Queued for upload ({display_label})...**\n{result.title}",
                     reply_markup=cancel_markup,
                 )
 
-            stop_dl = asyncio.Event()
-            dl_task = asyncio.create_task(
-                _stream_download_progress(status_msg, dl_state, stop_dl, display_label, reply_markup=cancel_markup)
-            )
+            if not await _acquire_or_cancel(upload_semaphore, job.cancel_async):
+                raise JobCancelledError("Cancelled by user.")
+
             try:
-                result = await asyncio.to_thread(
-                    download_media,
-                    url,
-                    video_id,
-                    work_dir,
-                    quality,
-                    format_id,
-                    mode,
-                    progress_cb,
-                    job.cancel_thread,
+                last_upload_time = [time.time()]
+                upload_started_at = time.monotonic()
+
+                async def upload_progress(current: int, total: int) -> None:
+                    if job.is_cancelled():
+                        client.stop_transmission()
+                        return
+                    now = time.time()
+                    if now - last_upload_time[0] < 2.5 and current < total:
+                        return
+                    pct = (current / total) * 100.0 if total > 0 else 0.0
+                    elapsed = max(0.001, time.monotonic() - upload_started_at)
+                    speed = current / elapsed
+                    eta = int((total - current) / speed) if (total > current and speed > 0) else 0
+                    meta_parts = [f"{format_bytes(current)} / {format_bytes(total)}"]
+                    if speed > 0:
+                        meta_parts.append(f"{format_bytes(speed)}/s")
+                    if eta > 0:
+                        meta_parts.append(f"ETA {eta}s")
+                    text = (
+                        f"📤 **Uploading ({display_label}) to Telegram...**\n"
+                        f"{result.title}\n"
+                        f"{generate_progress_bar(pct)}\n"
+                        + " · ".join(meta_parts)
+                    )
+                    last_upload_time[0] = now
+                    await _safe_edit(status_msg, text, reply_markup=cancel_markup)
+
+                await _safe_edit(
+                    status_msg,
+                    f"📤 **Uploading ({display_label}) to Telegram...**\n{result.title}",
+                    reply_markup=cancel_markup,
                 )
+
+                if result.is_audio:
+                    caption = _build_media_caption(result.title, "MP3 (192kbps)", file_size, is_audio=True)
+                    audio_kwargs: dict = {
+                        "chat_id": chat_id,
+                        "audio": result.filepath,
+                        "title": result.title,
+                        "caption": caption,
+                        "progress": upload_progress,
+                    }
+                    if result.duration > 0:
+                        audio_kwargs["duration"] = result.duration
+                    if result.thumb_path and os.path.exists(result.thumb_path):
+                        audio_kwargs["thumb"] = result.thumb_path
+                    await _run_cancellable_upload(client.send_audio(**audio_kwargs), job.cancel_async)
+                else:
+                    quality_text = _format_quality_label(result.width, result.height, quality)
+                    caption = _build_media_caption(result.title, quality_text, file_size, is_audio=False)
+                    video_kwargs: dict = {
+                        "chat_id": chat_id,
+                        "video": result.filepath,
+                        "file_name": _safe_video_filename(result.title),
+                        "caption": caption,
+                        "supports_streaming": True,
+                        "progress": upload_progress,
+                    }
+                    if result.duration > 0:
+                        video_kwargs["duration"] = result.duration
+                    if result.width > 0:
+                        video_kwargs["width"] = result.width
+                    if result.height > 0:
+                        video_kwargs["height"] = result.height
+                    if result.thumb_path and os.path.exists(result.thumb_path):
+                        video_kwargs["thumb"] = result.thumb_path
+                    await _run_cancellable_upload(client.send_video(**video_kwargs), job.cancel_async)
             finally:
-                stop_dl.set()
-                await dl_task
+                upload_semaphore.release()
         finally:
-            download_semaphore.release()
-
-        if job.is_cancelled():
-            raise JobCancelledError("Cancelled by user.")
-
-        if result.title and not job.target_title:
-            job.target_title = result.title
-        file_size = os.path.getsize(result.filepath)
-        if file_size > MAX_TELEGRAM_UPLOAD_BYTES:
-            await _safe_edit(
-                status_msg,
-                f"❌ `{display_label}` file is `{format_bytes(file_size)}`, which exceeds Telegram's 2 GB limit. "
-                "Please pick a smaller quality or format.",
-            )
-            return "failed"
-
-        if upload_semaphore.locked():
-            await _safe_edit(
-                status_msg,
-                f"⏳ **Queued for upload ({display_label})...**\n{result.title}",
-                reply_markup=cancel_markup,
-            )
-
-        if not await _acquire_or_cancel(upload_semaphore, job.cancel_async):
-            raise JobCancelledError("Cancelled by user.")
-
-        try:
-            last_upload_time = [time.time()]
-            upload_started_at = time.monotonic()
-
-            async def upload_progress(current: int, total: int) -> None:
-                if job.is_cancelled():
-                    client.stop_transmission()
-                    return
-                now = time.time()
-                if now - last_upload_time[0] < 2.5 and current < total:
-                    return
-                pct = (current / total) * 100.0 if total > 0 else 0.0
-                elapsed = max(0.001, time.monotonic() - upload_started_at)
-                speed = current / elapsed
-                eta = int((total - current) / speed) if (total > current and speed > 0) else 0
-                meta_parts = [f"{format_bytes(current)} / {format_bytes(total)}"]
-                if speed > 0:
-                    meta_parts.append(f"{format_bytes(speed)}/s")
-                if eta > 0:
-                    meta_parts.append(f"ETA {eta}s")
-                text = (
-                    f"📤 **Uploading ({display_label}) to Telegram...**\n"
-                    f"{result.title}\n"
-                    f"{generate_progress_bar(pct)}\n"
-                    + " · ".join(meta_parts)
-                )
-                last_upload_time[0] = now
-                await _safe_edit(status_msg, text, reply_markup=cancel_markup)
-
-            await _safe_edit(
-                status_msg,
-                f"📤 **Uploading ({display_label}) to Telegram...**\n{result.title}",
-                reply_markup=cancel_markup,
-            )
-
-            if result.is_audio:
-                caption = _build_media_caption(result.title, "MP3 (192kbps)", file_size, is_audio=True)
-                audio_kwargs: dict = {
-                    "chat_id": chat_id,
-                    "audio": result.filepath,
-                    "title": result.title,
-                    "caption": caption,
-                    "progress": upload_progress,
-                }
-                if result.duration > 0:
-                    audio_kwargs["duration"] = result.duration
-                if result.thumb_path and os.path.exists(result.thumb_path):
-                    audio_kwargs["thumb"] = result.thumb_path
-                await _run_cancellable_upload(client.send_audio(**audio_kwargs), job.cancel_async)
-            else:
-                quality_text = _format_quality_label(result.width, result.height, quality)
-                caption = _build_media_caption(result.title, quality_text, file_size, is_audio=False)
-                video_kwargs: dict = {
-                    "chat_id": chat_id,
-                    "video": result.filepath,
-                    "file_name": _safe_video_filename(result.title),
-                    "caption": caption,
-                    "supports_streaming": True,
-                    "progress": upload_progress,
-                }
-                if result.duration > 0:
-                    video_kwargs["duration"] = result.duration
-                if result.width > 0:
-                    video_kwargs["width"] = result.width
-                if result.height > 0:
-                    video_kwargs["height"] = result.height
-                if result.thumb_path and os.path.exists(result.thumb_path):
-                    video_kwargs["thumb"] = result.thumb_path
-                await _run_cancellable_upload(client.send_video(**video_kwargs), job.cancel_async)
-        finally:
-            upload_semaphore.release()
+            disk_slots.release()
 
         if status_msg is not None:
             with contextlib.suppress(Exception):
@@ -850,6 +899,7 @@ async def execute_download(
                     title=job.target_title,
                     url=job.target_url or url,
                 ),
+                retry_on_flood=True,
             )
         return "cancelled"
 
@@ -867,6 +917,7 @@ async def execute_download(
                         title=job.target_title,
                         url=job.target_url or url,
                     ),
+                    retry_on_flood=True,
                 )
             return "cancelled"
         err_text = str(exc)
@@ -877,14 +928,12 @@ async def execute_download(
                 client, chat_id, f"❌ **{display_label} Download / Upload failed:**\n`{err_text}`"
             )
         else:
-            await _safe_edit(status_msg, f"❌ **{display_label} Download / Upload failed:**\n`{err_text}`")
+            await _safe_edit(status_msg, f"❌ **{display_label} Download / Upload failed:**\n`{err_text}`", retry_on_flood=True)
         return "failed"
     finally:
-        if own_job:
-            job.cleanup()
-        else:
-            job.cleanup()
-        shutil.rmtree(work_dir, ignore_errors=True)
+        job.cleanup()
+        if work_dir:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
 
 async def execute_playlist_download(
@@ -954,7 +1003,7 @@ async def execute_playlist_download(
                 f"✅ Uploaded: `{ok_count}` · 🧹 Stopped & cleaned: `{cancel_count}`"
                 + (f" · ❌ Failed: `{fail_count}`" if fail_count else "")
             )
-            await _safe_edit(summary_msg, summary_text, reply_markup=None)
+            await _safe_edit(summary_msg, summary_text, reply_markup=None, retry_on_flood=True)
             return
 
         if fail_count == 0 and cancel_count == 0:
@@ -973,6 +1022,7 @@ async def execute_playlist_download(
             f"🎯 Range: `{range_label}` · `{label}`\n"
             f"{status_line}",
             reply_markup=None,
+            retry_on_flood=True,
         )
     finally:
         pl_job.cleanup()
@@ -992,30 +1042,50 @@ def _create_bot_client() -> Client:
     @client.on_message(filters.command("start"))
     async def start_cmd(cli: Client, message: Message) -> None:
         cookie_state = get_cookie_source_label()
-        await message.reply_text(
+        await _safe_reply(
+            message,
             "👋 **YouTube Downloader Bot (yt-dlp)**\n\n"
             "Send any YouTube video or playlist link and choose quality (**up to 4K/8K**), "
             "format (**MP4 / WEBM / MP3**), or use quick commands.\n"
-            "⚡ Supports **parallel downloads & uploads**, **multi-line batch links**, **playlist ranges** (`41-60`), "
-            "and always uploads videos as **streamable MP4** with **Title + Quality + Size**.\n\n"
+            "⚡ **Unlimited queue**, **2 parallel downloads + 2 parallel uploads**, "
+            "**multi-line batches**, **playlist ranges** (`41-60`), instant **Cancel**, "
+            "and always **streamable MP4** with **Title + Quality + Size**.\n\n"
             "**Quick commands:**\n"
             "• `https://youtu.be/... -q 1080p`\n"
             "• `https://youtu.be/... -q 480p webm` (or `-q 480w`)\n"
             "• `https://youtu.be/... -q 1080p webm` (or `-q 1080w`)\n"
             "• `https://youtube.com/playlist?list=... 41-60 -q 1080p webm`\n"
-            f"🍪 Cookies: `{cookie_state}`"
+            "• `/queue` — check active & queued tasks\n"
+            f"🍪 Cookies: `{cookie_state}`",
+        )
+
+    @client.on_message(filters.command(["queue", "status"]))
+    async def queue_cmd(cli: Client, message: Message) -> None:
+        active_dl = MAX_PARALLEL_DOWNLOADS - download_semaphore._value
+        active_ul = MAX_PARALLEL_UPLOADS - upload_semaphore._value
+        active_disk = MAX_BUFFERED_DISK_JOBS - disk_slots._value
+        free_mb = shutil.disk_usage(WORK_ROOT).free // (1024 * 1024)
+        await _safe_reply(
+            message,
+            "📊 **Queue & Pipeline Status**\n\n"
+            f"• Active Downloads: `{active_dl} / {MAX_PARALLEL_DOWNLOADS}`\n"
+            f"• Active Uploads: `{active_ul} / {MAX_PARALLEL_UPLOADS}`\n"
+            f"• Disk Pipeline Slots: `{active_disk} / {MAX_BUFFERED_DISK_JOBS}`\n"
+            f"• Total Active/Queued Tasks: `{len(ACTIVE_JOBS)}`\n"
+            f"• Disk Free: `{free_mb} MB`\n"
+            f"• Cookies: `{get_cookie_source_label()}`",
         )
 
     @client.on_message(filters.text & filters.regex(r"(youtube\.com|youtu\.be)"))
     async def process_video(cli: Client, message: Message) -> None:
         items = _parse_batch_requests(message.text or "")
         if not items:
-            await message.reply_text("❌ Could not extract a YouTube video or playlist ID from that link.")
+            await _safe_reply(message, "❌ Could not extract a YouTube video or playlist ID from that link.")
             return
 
         async def _handle_item(
             item: BatchItem,
-            status_msg: Message,
+            status_msg: Optional[Message],
             job: JobControl,
             total_items: int,
             pos: int,
@@ -1035,6 +1105,7 @@ def _create_bot_client() -> Client:
                     await _safe_edit(
                         status_msg,
                         _format_cancel_notice("🛑 **Playlist fetch cancelled**", url=item.url),
+                        retry_on_flood=True,
                     )
                     return
                 except Exception as exc:
@@ -1043,12 +1114,13 @@ def _create_bot_client() -> Client:
                         await _safe_edit(
                             status_msg,
                             _format_cancel_notice("🛑 **Playlist fetch cancelled**", url=item.url),
+                            retry_on_flood=True,
                         )
                         return
                     err = str(exc)
                     if len(err) > 700:
                         err = err[:700] + "..."
-                    await _safe_edit(status_msg, f"❌ **Failed to fetch playlist:**\n`{err}`")
+                    await _safe_edit(status_msg, f"❌ **Failed to fetch playlist:**\n`{err}`", retry_on_flood=True)
                     return
                 finally:
                     shutil.rmtree(work_dir, ignore_errors=True)
@@ -1058,13 +1130,14 @@ def _create_bot_client() -> Client:
                     await _safe_edit(
                         status_msg,
                         _format_cancel_notice("🛑 **Playlist fetch cancelled**", url=item.url),
+                        retry_on_flood=True,
                     )
                     return
 
                 if not pl_info.entries:
                     job.cleanup()
                     rng_msg = f" for range `{item.range_str}`" if item.range_str else ""
-                    await _safe_edit(status_msg, f"❌ No downloadable videos found in playlist{rng_msg}.")
+                    await _safe_edit(status_msg, f"❌ No downloadable videos found in playlist{rng_msg}.", retry_on_flood=True)
                     return
 
                 if item.spec:
@@ -1085,15 +1158,17 @@ def _create_bot_client() -> Client:
 
                 job.cleanup()
                 pl_key = uuid.uuid4().hex[:8]
-                if len(PENDING_PLAYLISTS) >= 100:
+                if len(PENDING_PLAYLISTS) >= 500:
                     PENDING_PLAYLISTS.pop(next(iter(PENDING_PLAYLISTS)))
                 PENDING_PLAYLISTS[pl_key] = (pl_info, item.range_str, item.url)
                 range_label = item.range_str or f"1-{len(pl_info.entries)}"
-                await status_msg.edit_text(
+                await _safe_edit(
+                    status_msg,
                     f"📑 **{pl_info.title}**\n"
                     f"🎯 Range: `{range_label}` · Found `{len(pl_info.entries)}` videos\n\n"
                     "Choose quality & format for all selected videos:",
                     reply_markup=build_playlist_keyboard(pl_key),
+                    retry_on_flood=True,
                 )
                 return
 
@@ -1126,61 +1201,72 @@ def _create_bot_client() -> Client:
                     await _safe_edit(
                         status_msg,
                         _format_cancel_notice("🛑 **Cancelled**", url=item.url),
+                        retry_on_flood=True,
                     )
                     return
                 keyboard = build_dynamic_keyboard(formats_info)
                 dur_str = format_duration(formats_info.duration)
-                await status_msg.edit_text(
+                await _safe_edit(
+                    status_msg,
                     f"🎬 **{formats_info.title}**\n"
                     f"⏱ Duration: `{dur_str}`\n\n"
                     "Choose quality & format:",
                     reply_markup=keyboard,
+                    retry_on_flood=True,
                 )
             except JobCancelledError:
                 await _safe_edit(
                     status_msg,
                     _format_cancel_notice("🛑 **Cancelled**", url=item.url),
+                    retry_on_flood=True,
                 )
             except Exception as exc:
                 if job.is_cancelled():
                     await _safe_edit(
                         status_msg,
                         _format_cancel_notice("🛑 **Cancelled**", url=item.url),
+                        retry_on_flood=True,
                     )
                     return
                 err = str(exc)
                 if len(err) > 700:
                     err = err[:700] + "..."
-                await _safe_edit(status_msg, f"❌ **Failed to fetch video formats:**\n`{err}`")
+                await _safe_edit(status_msg, f"❌ **Failed to fetch video formats:**\n`{err}`", retry_on_flood=True)
             finally:
                 job.cleanup()
                 shutil.rmtree(work_dir, ignore_errors=True)
 
-        prepared: list[tuple[BatchItem, Message, JobControl, int]] = []
-        for idx, item in enumerate(items, start=1):
-            prefix = f"[{idx}/{len(items)}] " if len(items) > 1 else ""
-            job = JobControl.create(target_url=item.url)
-            markup = _build_playlist_cancel_markup(job) if item.kind == "playlist" else _build_cancel_markup(job)
-            if item.kind == "playlist":
-                rng_txt = f" (`{item.range_str}`)" if item.range_str else ""
-                status_msg = await message.reply_text(
-                    f"🔍 {prefix}**Fetching playlist items{rng_txt}...**",
-                    reply_markup=markup,
-                )
-            elif item.spec:
-                _, _, label = item.spec
-                status_msg = await message.reply_text(
-                    f"⏳ {prefix}Preparing `{label}` download...",
-                    reply_markup=markup,
-                )
-            else:
-                status_msg = await message.reply_text(
-                    f"🔍 {prefix}**Checking all available qualities & formats...**",
-                    reply_markup=markup,
-                )
-            prepared.append((item, status_msg, job, idx))
+        async def _run_batch() -> None:
+            prepared: list[tuple[BatchItem, Optional[Message], JobControl, int]] = []
+            for idx, item in enumerate(items, start=1):
+                prefix = f"[{idx}/{len(items)}] " if len(items) > 1 else ""
+                job = JobControl.create(target_url=item.url)
+                markup = _build_playlist_cancel_markup(job) if item.kind == "playlist" else _build_cancel_markup(job)
+                if item.kind == "playlist":
+                    rng_txt = f" (`{item.range_str}`)" if item.range_str else ""
+                    status_msg = await _safe_reply(
+                        message,
+                        f"🔍 {prefix}**Fetching playlist items{rng_txt}...**",
+                        reply_markup=markup,
+                    )
+                elif item.spec:
+                    _, _, label = item.spec
+                    status_msg = await _safe_reply(
+                        message,
+                        f"⏳ {prefix}Preparing `{label}` download...",
+                        reply_markup=markup,
+                    )
+                else:
+                    status_msg = await _safe_reply(
+                        message,
+                        f"🔍 {prefix}**Checking all available qualities & formats...**",
+                        reply_markup=markup,
+                    )
+                prepared.append((item, status_msg, job, idx))
 
-        await asyncio.gather(*(_handle_item(item, sm, jb, len(items), idx) for item, sm, jb, idx in prepared))
+            await asyncio.gather(*(_handle_item(item, sm, jb, len(items), idx) for item, sm, jb, idx in prepared))
+
+        _spawn_task(_run_batch())
 
     @client.on_callback_query(filters.regex(r"^cancel\|"))
     async def on_cancel_job(cli: Client, callback_query: CallbackQuery) -> None:
@@ -1228,6 +1314,7 @@ def _create_bot_client() -> Client:
             callback_query.message,
             _format_cancel_notice("🛑 **Cancelled**", title=title, url=url, footer=""),
             reply_markup=None,
+            retry_on_flood=True,
         )
 
     @client.on_callback_query(filters.regex(r"^pl\|"))
@@ -1250,17 +1337,19 @@ def _create_bot_client() -> Client:
         label = "MP3" if mode == "mp3" else (f"{res_name} WEBM" if mode == "webm" else res_name)
         pl_job = JobControl.create(target_url=pl_url, target_title=pl_info.title)
         await callback_query.answer(f"Starting playlist ({label})...")
-        await execute_playlist_download(
-            cli,
-            callback_query.message.chat.id,
-            pl_info,
-            range_str,
-            callback_query.message,
-            quality=quality,
-            mode=mode,
-            label=label,
-            pl_job=pl_job,
-            playlist_url=pl_url,
+        _spawn_task(
+            execute_playlist_download(
+                cli,
+                callback_query.message.chat.id,
+                pl_info,
+                range_str,
+                callback_query.message,
+                quality=quality,
+                mode=mode,
+                label=label,
+                pl_job=pl_job,
+                playlist_url=pl_url,
+            )
         )
 
     @client.on_callback_query(filters.regex(r"^dl\|"))
@@ -1285,16 +1374,18 @@ def _create_bot_client() -> Client:
             f"⏳ Preparing `{label}` download...",
             reply_markup=_build_cancel_markup(job),
         )
-        await execute_download(
-            cli,
-            callback_query.message.chat.id,
-            url,
-            video_id,
-            status_msg,
-            label=label,
-            format_id=format_id,
-            mode=mode,
-            job=job,
+        _spawn_task(
+            execute_download(
+                cli,
+                callback_query.message.chat.id,
+                url,
+                video_id,
+                status_msg,
+                label=label,
+                format_id=format_id,
+                mode=mode,
+                job=job,
+            )
         )
 
     return client
@@ -1376,6 +1467,13 @@ async def on_startup() -> None:
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
     global bot, bot_start_task
+    for job in list(ACTIVE_JOBS.values()):
+        job.cancel()
+    if BACKGROUND_TASKS:
+        for t in list(BACKGROUND_TASKS):
+            t.cancel()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(asyncio.gather(*BACKGROUND_TASKS, return_exceptions=True), timeout=5.0)
     if bot_start_task and not bot_start_task.done():
         bot_start_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -1400,6 +1498,9 @@ async def ping() -> dict:
         "parallel": {
             "max_downloads": MAX_PARALLEL_DOWNLOADS,
             "max_uploads": MAX_PARALLEL_UPLOADS,
+            "max_buffered_disk_jobs": MAX_BUFFERED_DISK_JOBS,
+            "active_jobs": len(ACTIVE_JOBS),
+            "background_tasks": len(BACKGROUND_TASKS),
         },
         "storage": _get_storage_debug(),
     }
