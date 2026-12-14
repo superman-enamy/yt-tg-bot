@@ -83,6 +83,50 @@ def _safe_video_filename(title: str) -> str:
     return f"{cleaned or 'video'}.mp4"
 
 
+def _format_quality_label(width: int, height: int, requested_quality: Optional[str] = None) -> str:
+    """Determine clean human-readable video quality (e.g. 480p, 1080p, 4K) from dimensions."""
+    if width > 0 and height > 0:
+        short_side = min(width, height)
+        long_side = max(width, height)
+        if long_side >= 7000 or short_side >= 4000:
+            return "8K (4320p)"
+        if long_side >= 3600 or short_side >= 2000:
+            return "4K (2160p)"
+        if long_side >= 2400 or short_side >= 1350:
+            return "2K (1440p)"
+        if long_side >= 1800 or short_side >= 1000:
+            return "1080p"
+        if long_side >= 1200 or short_side >= 680:
+            return "720p"
+        if long_side >= 800 or short_side >= 440:
+            return "480p"
+        if long_side >= 600 or short_side >= 330:
+            return "360p"
+        if long_side >= 400 or short_side >= 220:
+            return "240p"
+        return f"{short_side}p"
+
+    if requested_quality and str(requested_quality).isdigit():
+        q = int(requested_quality)
+        if q == 4320:
+            return "8K (4320p)"
+        if q == 2160:
+            return "4K (2160p)"
+        if q == 1440:
+            return "2K (1440p)"
+        return f"{q}p"
+    return "HD"
+
+
+def _build_media_caption(title: str, quality_text: str, file_size: int, is_audio: bool) -> str:
+    """Build a clean Telegram caption with title, quality, and size (no URL or format clutter)."""
+    safe_title = (title or ("Audio" if is_audio else "Video")).strip()[:880]
+    size_text = format_bytes(file_size)
+    if is_audio:
+        return f"🎵 **{safe_title}**\n\n🎧 **Quality:** {quality_text}\n📦 **Size:** {size_text}"
+    return f"🎬 **{safe_title}**\n\n📊 **Quality:** {quality_text}\n📦 **Size:** {size_text}"
+
+
 _RES_TOKEN = r"(8k|4320|4k|2160|2k|1440|1080|720|480|360|240|144)"
 _QUALITY_FLAG_RE = re.compile(
     rf"(?:^|\s)-q\s*(?:"
@@ -384,11 +428,12 @@ async def execute_download(
             await _safe_edit(status_msg, f"📤 **Uploading ({label}) to Telegram...**\n{result.title}")
 
             if result.is_audio:
+                caption = _build_media_caption(result.title, "MP3 (192kbps)", file_size, is_audio=True)
                 audio_kwargs: dict = {
                     "chat_id": chat_id,
                     "audio": result.filepath,
                     "title": result.title,
-                    "caption": f"🎵 **{result.title}**\n\n🔗 {url}",
+                    "caption": caption,
                     "progress": upload_progress,
                 }
                 if result.duration > 0:
@@ -397,11 +442,13 @@ async def execute_download(
                     audio_kwargs["thumb"] = result.thumb_path
                 await client.send_audio(**audio_kwargs)
             else:
+                quality_text = _format_quality_label(result.width, result.height, quality)
+                caption = _build_media_caption(result.title, quality_text, file_size, is_audio=False)
                 video_kwargs: dict = {
                     "chat_id": chat_id,
                     "video": result.filepath,
                     "file_name": _safe_video_filename(result.title),
-                    "caption": f"🎬 **{result.title}**\n\n🔗 {url}",
+                    "caption": caption,
                     "supports_streaming": True,
                     "progress": upload_progress,
                 }
