@@ -633,7 +633,9 @@ def download_media(
         if not progress_cb:
             return
         status = d.get("status")
-        hook_title = str((d.get("info_dict") or {}).get("title") or "").strip()
+        info_dict = d.get("info_dict") or {}
+        hook_title = str(info_dict.get("title") or "").strip()
+        hook_res = _resolution_bucket(info_dict) if (info_dict.get("height") or info_dict.get("format_note")) else 0
         if status == "downloading":
             payload = {
                 "stage": "downloading",
@@ -644,6 +646,8 @@ def download_media(
             }
             if hook_title:
                 payload["title"] = hook_title
+            if hook_res >= 144:
+                payload["resolution"] = hook_res
             progress_cb(payload)
         elif status == "finished":
             payload = {
@@ -655,6 +659,8 @@ def download_media(
             }
             if hook_title:
                 payload["title"] = hook_title
+            if hook_res >= 144:
+                payload["resolution"] = hook_res
             progress_cb(payload)
 
     def pp_hook(d: dict) -> None:

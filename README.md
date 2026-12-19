@@ -13,7 +13,8 @@ FastAPI + Pyrogram Telegram bot powered by `yt-dlp[default]`, `ffmpeg`, and `den
 - **Direct Quick Flag Mode (`-q`):** Skip quality buttons using flags like `-q 1080p`, `-q 480p webm`, `-q 1080w`, `-q 4k`, or `-q mp3`.
 - **Multi-Line Batch Processing:** Send multiple YouTube links in one message (one per line) with individual `-q` flags or a single shared `-q` line.
 - **Playlist & Range Support:** Download full playlists or specific index ranges (such as `41-60` or `from 41 to 60`), either interactively with a quality picker or directly with `-q`.
-- **Instant Cancel & Cleanup (Any Stage):** Inline **❌ Cancel** buttons appear on format menus, queued jobs, active downloads (`yt-dlp`), FFmpeg conversions, uploads (`stop_transmission`), and whole playlist batches (**🛑 Cancel Whole Playlist** / **❌ Cancel Video**) — cancelling stops processing immediately and deletes all temp files on disk.
+- **Human-Readable Live Progress & Instant Cancel:** Progress cards show clear quality labels (`1080p MP4`, `480p WEBM`, `4K (2160p) MP4`, `MP3 Audio`) alongside a clickable video/playlist title hyperlink and inline **❌ Cancel** buttons (**🛑 Cancel Whole Playlist** / **❌ Cancel Video**) that stop downloads, FFmpeg, or uploads (`stop_transmission`) and clean temp files immediately.
+- **Wake-Up "I'm Alive" Telegram Alert:** Automatically notifies your Telegram chat (`OWNER_CHAT_ID` / `/notify on`) the moment the bot connects after waking from sleep or resuming from paused (and supports `/alive` or `/ping` plus authenticated `/wake` pings from the Cloudflare Wake Worker).
 - **Disk-Backed Storage (`/app/work`):** Downloads, `yt-dlp` temp chunks, FFmpeg faststart intermediates, and `deno`/`yt-dlp` caches write to `/app/work` (`overlay` disk) instead of RAM-backed `/tmp` (`tmpfs`), keeping 512 MB free-tier containers stable.
 - **Health Endpoint (`GET /`):** Reports bot connection state, cookie source, parallel worker limits, and container mount/disk stats on port `8080`, with background `FloodWait` startup retries.
 
@@ -104,6 +105,8 @@ Bot extracts items `41–60` and lets you tap a single button (`4K`, `2K`, `1080
 | `API_ID` | Yes | Telegram API ID |
 | `API_HASH` | Yes | Telegram API Hash |
 | `BOT_TOKEN` | Yes | Telegram Bot Token |
+| `OWNER_CHAT_ID` | Recommended | Telegram chat ID to receive automatic `"🟢 Bot is Alive & Ready!"` wake-up alerts |
+| `WAKE_PING_TOKEN` | Optional | Shared secret header (`X-Wake-Token`) for `POST /wake` pings when the Cloudflare Wake Worker checks an already-running bot |
 | `YT_COOKIES_GZ_B64` | Recommended | Gzip + Base64-encoded Netscape `cookie.txt` (compact for 4KB env limits) |
 | `YT_COOKIES_B64` | Optional | Base64-encoded `cookie.txt` |
 | `YT_COOKIES` | Optional | Raw Netscape cookie text |
@@ -140,3 +143,23 @@ Wake URL format (keep `?key=...` private):
 https://<your-worker>.workers.dev/?key=<YOUR_WAKE_SECRET>
 ```
 Append `&format=json` for JSON responses.
+
+### Auto-Wake When Sending Telegram Tasks (Webhook + Cloudflare D1 Queue)
+
+Instead of waking the bot manually first, you can set the Telegram Webhook on `@BotFather` token to the Worker so **sending a link or command while Offline automatically starts the bot and runs your task**:
+
+1. While Offline (`sleeping` / `paused`), sending a YouTube URL, `-q` command, playlist, or button tap hits `POST /tg-webhook/yt` on Cloudflare Worker.
+2. The Worker stores the update in **Cloudflare D1** (`pending_updates`), immediately notifies you in Telegram (`⏳ Your bot was offline — starting it up now...`), and triggers Blitz wake/resume automatically (including automatic sibling RAM failover if needed).
+3. As soon as the Blitz container connects to Telegram (`bot.start()`), `yt-tg-bot` fetches queued updates from `GET /internal/pending/yt`, edits the `⏳` message into `🟢 Bot is Alive & Ready!`, and immediately runs your queued tasks (checking qualities, starting `-q` downloads, etc.) in order.
+4. When already Online (`bot_connected: true` and `draining: false`), updates forward straight to `POST /tg-update` with zero delay. Pyrogram MTProto peers/session are synced to D1 (`GET/POST /internal/session/yt`) so **up to 2 GB streaming uploads** stay fast across restarts, with automatic Bot API fallback for files `<= 50 MB` on brand-new chats.
+
+**Additional Blitz environment variables (for Webhook + Auto-Wake mode):**
+- `WAKE_WORKER_URL` — Base URL of your Cloudflare Worker (e.g. `https://<your-worker>.workers.dev`)
+- `WAKE_PING_TOKEN` — Shared secret header (`X-Wake-Token`) between Worker and `yt-tg-bot`
+- `WORKER_BOT_SLUG` — Bot key inside Worker (default: `yt`)
+
+**Additional Cloudflare Worker bindings & secrets:**
+- `DB` — Cloudflare **D1 Database** binding (auto-initializes `pending_updates`, `wake_notices`, `wake_locks`, and `bot_sessions` tables)
+- `TG_WEBHOOK_SECRET` — Secret token configured in Telegram `setWebhook` (`X-Telegram-Bot-Api-Secret-Token`)
+- `TG_BOT_TOKEN_YT` — Telegram Bot API token for the `yt` slug used by the Worker to send/update `⏳ Starting...` notices
+- `WAKE_PING_TOKEN` — Matching shared secret for `POST /tg-update` and `GET/POST /internal/*`

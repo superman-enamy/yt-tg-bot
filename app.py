@@ -9,6 +9,8 @@ except RuntimeError:
 
 import contextlib
 import glob
+import hmac
+import json
 import math
 import os
 import re
@@ -20,11 +22,21 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional
 
+import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI
-from pyrogram import Client, filters
-from pyrogram.errors import FloodWait, MessageNotModified
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pyrogram import Client, enums, filters
+from pyrogram.errors import FloodWait, MessageNotModified, PeerIdInvalid
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from tg_compat import (
+    BotApiMessage,
+    bot_api_call,
+    bot_api_send_media_under_50mb,
+    build_bot_api_text_payload,
+    parse_webhook_update,
+)
 
 from downloader import (
     JobCancelledError,
@@ -45,7 +57,10 @@ load_dotenv()
 API_ID = os.environ.get("API_ID")
 API_HASH = os.environ.get("API_HASH")
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
+WAKE_WORKER_URL = os.environ.get("WAKE_WORKER_URL", "").strip().rstrip("/")
+WORKER_BOT_SLUG = os.environ.get("WORKER_BOT_SLUG", "yt").strip() or "yt"
 MAX_TELEGRAM_UPLOAD_BYTES = 2000 * 1024 * 1024
+BOT_API_UPLOAD_FALLBACK_BYTES = 50 * 1024 * 1024
 
 WORK_ROOT = os.environ.get("WORK_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "work")
 TMP_ROOT = os.path.join(WORK_ROOT, "tmp")
@@ -78,6 +93,18 @@ QUALITY_ALIASES = {
 app = FastAPI()
 bot: Optional[Client] = None
 bot_start_task: Optional[asyncio.Task] = None
+_alive_notify_lock = asyncio.Lock()
+_last_alive_notify_at: float = 0.0
+ALIVE_CHATS_FILE = os.path.join(WORK_ROOT, "alive_chats.json")
+_http_client: Optional[httpx.AsyncClient] = None
+_http_client_loop: Optional[asyncio.AbstractEventLoop] = None
+_pending_drain_done = asyncio.Event()
+_processed_updates_lock = asyncio.Lock()
+PROCESSED_UPDATE_IDS: dict[int, float] = {}
+KNOWN_CHAT_USERNAMES: dict[int, str] = {}
+_session_sync_lock = asyncio.Lock()
+_session_sync_task: Optional[asyncio.Task] = None
+_last_synced_peer_ids: set[int] = set()
 MAX_PARALLEL_DOWNLOADS = max(1, int(os.environ.get("MAX_PARALLEL_DOWNLOADS", "2")))
 MAX_PARALLEL_UPLOADS = max(1, int(os.environ.get("MAX_PARALLEL_UPLOADS", "2")))
 MAX_BUFFERED_DISK_JOBS = MAX_PARALLEL_DOWNLOADS + MAX_PARALLEL_UPLOADS
@@ -86,6 +113,19 @@ upload_semaphore = asyncio.Semaphore(MAX_PARALLEL_UPLOADS)
 disk_slots = asyncio.Semaphore(MAX_BUFFERED_DISK_JOBS)
 BACKGROUND_TASKS: set[asyncio.Task] = set()
 PENDING_PLAYLISTS: dict[str, tuple[PlaylistInfo, Optional[str], str]] = {}
+FORMAT_LABEL_CACHE: dict[tuple[str, str, str], tuple[str, str]] = {}
+MODE_DISPLAY_EXT = {
+    "mp4": "MP4",
+    "mp4m": "MP4",
+    "webm": "WEBM",
+    "webmm": "WEBM",
+    "mp3": "MP3",
+}
+RES_DISPLAY_LABELS = {
+    4320: "8K (4320p)",
+    2160: "4K (2160p)",
+    1440: "2K (1440p)",
+}
 PLAYLIST_QUALITY_CHOICES: list[tuple[str, str, str]] = [
     ("2160", "mp4", "4K"),
     ("2160", "webm", "4K"),
@@ -203,17 +243,29 @@ def _safe_video_filename(title: str) -> str:
     return f"{cleaned or 'video'}.mp4"
 
 
+def _human_res_label(res: int) -> str:
+    """Format a standard integer vertical resolution into a human-friendly label."""
+    if res in RES_DISPLAY_LABELS:
+        return RES_DISPLAY_LABELS[res]
+    return f"{res}p" if res > 0 else "Best"
+
+
+def _human_mode_ext(mode: str) -> str:
+    """Resolve internal mode code ('mp4', 'mp4m', 'webm', 'webmm', 'mp3') cleanly without character stripping."""
+    return MODE_DISPLAY_EXT.get((mode or "").lower(), "MP4")
+
+
 def _format_quality_label(width: int, height: int, requested_quality: Optional[str] = None) -> str:
-    """Determine clean human-readable video quality (e.g. 480p, 1080p, 4K) from dimensions."""
+    """Determine clean human-readable video quality (e.g. 480p, 1080p, 4K (2160p)) from dimensions."""
     if width > 0 and height > 0:
         short_side = min(width, height)
         long_side = max(width, height)
         if long_side >= 7000 or short_side >= 4000:
-            return "8K (4320p)"
+            return _human_res_label(4320)
         if long_side >= 3600 or short_side >= 2000:
-            return "4K (2160p)"
+            return _human_res_label(2160)
         if long_side >= 2400 or short_side >= 1350:
-            return "2K (1440p)"
+            return _human_res_label(1440)
         if long_side >= 1800 or short_side >= 1000:
             return "1080p"
         if long_side >= 1200 or short_side >= 680:
@@ -227,14 +279,7 @@ def _format_quality_label(width: int, height: int, requested_quality: Optional[s
         return f"{short_side}p"
 
     if requested_quality and str(requested_quality).isdigit():
-        q = int(requested_quality)
-        if q == 4320:
-            return "8K (4320p)"
-        if q == 2160:
-            return "4K (2160p)"
-        if q == 1440:
-            return "2K (1440p)"
-        return f"{q}p"
+        return _human_res_label(int(requested_quality))
     return "HD"
 
 
@@ -268,18 +313,18 @@ def _parse_quality_flag(text: str) -> tuple[Optional[tuple[str, str, str]], str]
     if only_fmt:
         fmt = only_fmt.lower()
         if fmt == "mp3":
-            spec = ("mp3", "mp3", "MP3")
+            spec = ("mp3", "mp3", "MP3 Audio")
         elif fmt == "webm":
-            spec = ("2160", "webm", "WEBM")
+            spec = ("2160", "webm", "Best WEBM")
         else:
-            spec = ("2160", "mp4", "MP4")
+            spec = ("2160", "mp4", "Best MP4")
     else:
         raw_res = (match.group("pre_res") or match.group("res")).lower()
         raw_fmt = (match.group("pre_fmt") or match.group("attached_fmt") or match.group("spaced_fmt") or "mp4").lower()
         mode = "webm" if raw_fmt in ("w", "webm") else "mp4"
         quality = QUALITY_ALIASES[raw_res]
-        res_label = raw_res.upper() if raw_res.endswith("k") else f"{raw_res}P"
-        label = f"{res_label} WEBM" if mode == "webm" else res_label
+        res_label = _human_res_label(int(quality))
+        label = f"{res_label} {'WEBM' if mode == 'webm' else 'MP4'}"
         spec = (quality, mode, label)
 
     remainder = re.sub(r"\s+", " ", text[: match.start()] + " " + text[match.end() :]).strip()
@@ -468,6 +513,12 @@ def build_dynamic_keyboard(info: VideoFormatsInfo) -> InlineKeyboardMarkup:
             over_limit = opt.estimated_bytes > MAX_TELEGRAM_UPLOAD_BYTES
             icon = "⚠️" if over_limit else ("🎬" if opt.ext == "mp4" else "🎞")
             ext_upper = opt.ext.upper()
+            if len(FORMAT_LABEL_CACHE) >= 2000:
+                FORMAT_LABEL_CACHE.pop(next(iter(FORMAT_LABEL_CACHE)))
+            FORMAT_LABEL_CACHE[(info.video_id, opt.format_id, opt.mode)] = (
+                str(opt.resolution),
+                f"{_human_res_label(opt.resolution)} {ext_upper}",
+            )
             text = f"{icon} {opt.label} · {ext_upper}" + (f" · {size_txt}" if size_txt else "")
             row.append(InlineKeyboardButton(text, callback_data=cb))
         if row:
@@ -570,11 +621,15 @@ async def _safe_reply(
     message: Message,
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
+    parse_mode: Optional[enums.ParseMode] = None,
 ) -> Optional[Message]:
     """Reply to a Telegram message while tolerating FloodWait."""
+    kwargs: dict = {"disable_web_page_preview": True, "reply_markup": reply_markup}
+    if parse_mode is not None:
+        kwargs["parse_mode"] = parse_mode
     for _ in range(3):
         try:
-            return await message.reply_text(text, disable_web_page_preview=True, reply_markup=reply_markup)
+            return await message.reply_text(text, **kwargs)
         except FloodWait as fw:
             await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
         except Exception:
@@ -583,19 +638,36 @@ async def _safe_reply(
 
 
 async def _safe_send_message(
-    client: Client,
+    client: Optional[Client],
     chat_id: int,
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> Optional[Message]:
-    """Send a Telegram status message, tolerating FloodWait."""
-    for _ in range(3):
-        try:
-            return await client.send_message(chat_id, text, disable_web_page_preview=True, reply_markup=reply_markup)
-        except FloodWait as fw:
-            await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
-        except Exception:
-            return None
+    """Send a Telegram status message, falling back to Bot API if MTProto peer cache is cold."""
+    if client is not None and getattr(client, "is_connected", False):
+        for _ in range(3):
+            try:
+                return await client.send_message(chat_id, text, disable_web_page_preview=True, reply_markup=reply_markup)
+            except FloodWait as fw:
+                await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
+            except PeerIdInvalid:
+                break
+            except Exception:
+                break
+
+    if BOT_TOKEN:
+        with contextlib.suppress(Exception):
+            payload = await build_bot_api_text_payload(
+                chat_id=chat_id,
+                text=text,
+                disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
+            http_cli = _get_http_client()
+            data = await bot_api_call(http_cli, BOT_TOKEN, "sendMessage", payload)
+            result = data.get("result")
+            if isinstance(result, dict):
+                return BotApiMessage.from_raw(result, BOT_TOKEN, http_cli)  # type: ignore[return-value]
     return None
 
 
@@ -627,6 +699,435 @@ async def _acquire_or_cancel(semaphore: asyncio.Semaphore, cancel_async: asyncio
         raise
 
 
+def _resolve_button_selection(
+    reply_markup: Optional[InlineKeyboardMarkup],
+    callback_data: str,
+    video_id: str,
+    format_id: str,
+    mode: str,
+) -> tuple[Optional[str], str]:
+    """Resolve human-readable quality & label from the clicked button text, cache, or clean fallback."""
+    if mode == "mp3":
+        return "mp3", "MP3 Audio"
+
+    ext_upper = _human_mode_ext(mode)
+    if reply_markup and getattr(reply_markup, "inline_keyboard", None):
+        for row in reply_markup.inline_keyboard:
+            for btn in row:
+                if getattr(btn, "callback_data", None) == callback_data and getattr(btn, "text", None):
+                    raw_txt = re.sub(r"^[^\w\d]+", "", btn.text).strip()
+                    parts = [p.strip() for p in raw_txt.split("·") if p.strip()]
+                    res_match = re.search(r"\b(\d{3,4})p\b", parts[0] if parts else raw_txt, re.IGNORECASE)
+                    if res_match:
+                        res_val = int(res_match.group(1))
+                        return str(res_val), f"{_human_res_label(res_val)} {ext_upper}"
+                    if len(parts) >= 2 and parts[1].upper() in ("MP4", "WEBM"):
+                        return None, f"{parts[0]} {parts[1].upper()}"
+
+    cached = FORMAT_LABEL_CACHE.get((video_id, format_id, mode))
+    if cached:
+        return cached
+
+    return None, f"{ext_upper} Video"
+
+
+def _parse_env_chat_ids() -> list[int]:
+    """Collect configured Telegram owner/notification chat IDs from environment variables."""
+    ids: list[int] = []
+    for var_name in ("OWNER_CHAT_ID", "ADMIN_ID", "NOTIFY_CHAT_IDS"):
+        raw = os.environ.get(var_name, "").strip()
+        if not raw:
+            continue
+        for token in re.split(r"[,\s]+", raw):
+            token = token.strip()
+            if token and re.fullmatch(r"-?\d+", token):
+                cid = int(token)
+                if cid not in ids:
+                    ids.append(cid)
+    return ids
+
+
+def _load_saved_alive_state() -> dict:
+    try:
+        with open(ALIVE_CHATS_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"subscribed": [], "disabled": []}
+
+
+def _save_alive_state(state: dict) -> None:
+    with contextlib.suppress(Exception):
+        os.makedirs(WORK_ROOT, exist_ok=True)
+        with open(ALIVE_CHATS_FILE, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+
+
+def _remember_alive_chat(chat_id: int, force_subscribe: bool = False) -> None:
+    """Remember a Telegram chat ID for wake notifications without overriding env owner scoping."""
+    env_ids = _parse_env_chat_ids()
+    if env_ids and not force_subscribe:
+        return
+    state = _load_saved_alive_state()
+    sub = [int(x) for x in state.get("subscribed", []) if isinstance(x, int) or str(x).lstrip("-").isdigit()]
+    dis = [int(x) for x in state.get("disabled", []) if isinstance(x, int) or str(x).lstrip("-").isdigit()]
+    if chat_id in dis and not force_subscribe:
+        return
+    if chat_id in dis and force_subscribe:
+        dis = [x for x in dis if x != chat_id]
+    if chat_id not in sub:
+        sub.append(chat_id)
+    _save_alive_state({"subscribed": sub[-50:], "disabled": dis})
+
+
+def _set_chat_alive_pref(chat_id: int, enabled: bool) -> None:
+    """Opt in or out of wake-up alive alerts for a chat."""
+    state = _load_saved_alive_state()
+    sub = [int(x) for x in state.get("subscribed", []) if isinstance(x, int) or str(x).lstrip("-").isdigit()]
+    dis = [int(x) for x in state.get("disabled", []) if isinstance(x, int) or str(x).lstrip("-").isdigit()]
+    if enabled:
+        dis = [x for x in dis if x != chat_id]
+        if chat_id not in sub:
+            sub.append(chat_id)
+    else:
+        sub = [x for x in sub if x != chat_id]
+        if chat_id not in dis:
+            dis.append(chat_id)
+    _save_alive_state({"subscribed": sub[-50:], "disabled": dis})
+
+
+def _get_alive_target_chat_ids() -> list[int]:
+    """Return deduplicated Telegram chat IDs that should receive wake-up notifications."""
+    state = _load_saved_alive_state()
+    disabled = {int(x) for x in state.get("disabled", []) if str(x).lstrip("-").isdigit()}
+    targets: list[int] = []
+    for cid in _parse_env_chat_ids() + [
+        int(x) for x in state.get("subscribed", []) if str(x).lstrip("-").isdigit()
+    ]:
+        if cid not in disabled and cid not in targets:
+            targets.append(cid)
+    return targets
+
+
+def _build_alive_message(reason: str = "awake") -> str:
+    """Build an HTML status notice confirming the bot is awake and ready for tasks."""
+    free_mb = shutil.disk_usage(WORK_ROOT).free // (1024 * 1024)
+    header = "🟢 <b>Bot is Alive &amp; Ready!</b>" if reason == "awake" else "🟢 <b>Bot is Awake &amp; Running!</b>"
+    return (
+        f"{header}\n\n"
+        f"⚡ <b>Pipeline:</b> {MAX_PARALLEL_DOWNLOADS} downloads + {MAX_PARALLEL_UPLOADS} uploads (Unlimited queue)\n"
+        f"🍪 <b>Cookies:</b> <code>{get_cookie_source_label()}</code>\n"
+        f"💾 <b>Disk Free:</b> <code>{free_mb:,} MB</code>\n\n"
+        "Send any YouTube link, multi-line batch, or playlist now!"
+    )
+
+
+def _is_webhook_mode() -> bool:
+    """Return True when the Cloudflare Auto-Wake Webhook + D1 Queue integration is configured."""
+    return bool(WAKE_WORKER_URL and os.environ.get("WAKE_PING_TOKEN", "").strip() and BOT_TOKEN)
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Return a shared httpx.AsyncClient bound to the current event loop."""
+    global _http_client, _http_client_loop
+    loop = asyncio.get_running_loop()
+    if _http_client is None or _http_client.is_closed or _http_client_loop is not loop:
+        _http_client = httpx.AsyncClient(timeout=20.0)
+        _http_client_loop = loop
+    return _http_client
+
+
+def _worker_headers() -> dict[str, str]:
+    return {"X-Wake-Token": os.environ.get("WAKE_PING_TOKEN", "").strip()}
+
+
+def _record_known_username(obj) -> None:
+    """Cache public @username -> chat_id mappings so cold MTProto starts can resolve private peers."""
+    if obj is None:
+        return
+    msg = getattr(obj, "message", obj)
+    chat = getattr(msg, "chat", None)
+    if chat and getattr(chat, "id", None) is not None:
+        cid = int(chat.id)
+        uname = str(getattr(chat, "username", "") or "").strip()
+        if uname:
+            KNOWN_CHAT_USERNAMES[cid] = uname
+    from_user = getattr(obj, "from_user", None)
+    if from_user and getattr(from_user, "id", None) is not None:
+        uid = int(from_user.id)
+        uname = str(getattr(from_user, "username", "") or "").strip()
+        if uname:
+            KNOWN_CHAT_USERNAMES[uid] = uname
+
+
+async def _mark_update_seen(update_id: int) -> bool:
+    """Return True if update_id has not been processed recently, else False."""
+    now = time.monotonic()
+    async with _processed_updates_lock:
+        if update_id in PROCESSED_UPDATE_IDS:
+            return False
+        PROCESSED_UPDATE_IDS[update_id] = now
+        if len(PROCESSED_UPDATE_IDS) > 2000:
+            cutoff = now - 3600.0
+            stale = [k for k, ts in PROCESSED_UPDATE_IDS.items() if ts < cutoff]
+            for k in stale:
+                PROCESSED_UPDATE_IDS.pop(k, None)
+            while len(PROCESSED_UPDATE_IDS) > 2000:
+                PROCESSED_UPDATE_IDS.pop(next(iter(PROCESSED_UPDATE_IDS)))
+        return True
+
+
+async def _send_telegram_bot_api(chat_id: int, html_text: str) -> bool:
+    """Send an HTML Telegram message via Bot API HTTP (works on cold start with empty MTProto peer cache)."""
+    if not BOT_TOKEN:
+        return False
+    payload = {
+        "chat_id": chat_id,
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    try:
+        http_cli = _get_http_client()
+        await bot_api_call(http_cli, BOT_TOKEN, "sendMessage", payload)
+        return True
+    except Exception:
+        return False
+
+
+async def _notify_alive_once(
+    reason: str = "awake",
+    cooldown_seconds: float = 20.0,
+    skip_chats: Optional[set[int]] = None,
+) -> bool:
+    """Notify owner/subscribed chats once when waking up so the user knows tasks can start."""
+    global _last_alive_notify_at
+    if not BOT_TOKEN:
+        return False
+    targets = [cid for cid in _get_alive_target_chat_ids() if not skip_chats or cid not in skip_chats]
+    if not targets:
+        return False
+    async with _alive_notify_lock:
+        now = time.monotonic()
+        if _last_alive_notify_at > 0 and (now - _last_alive_notify_at) < cooldown_seconds:
+            return False
+        text = _build_alive_message(reason=reason)
+        results = await asyncio.gather(*(_send_telegram_bot_api(cid, text) for cid in targets), return_exceptions=True)
+        sent_any = any(r is True for r in results)
+        if sent_any:
+            _last_alive_notify_at = time.monotonic()
+        return sent_any
+
+
+def _verify_wake_token(provided: str) -> bool:
+    expected = os.environ.get("WAKE_PING_TOKEN", "").strip()
+    if not expected or not provided:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+async def _fetch_worker_session() -> tuple[Optional[str], list]:
+    """Load persisted Pyrogram session string and peer access hashes from Cloudflare D1."""
+    if not _is_webhook_mode():
+        return None, []
+    try:
+        resp = await _get_http_client().get(
+            f"{WAKE_WORKER_URL}/internal/session/{WORKER_BOT_SLUG}",
+            headers=_worker_headers(),
+            timeout=10.0,
+        )
+        if resp.status_code != 200:
+            return None, []
+        data = resp.json()
+        session_obj = data.get("session") if isinstance(data, dict) else None
+        if not isinstance(session_obj, dict):
+            return None, []
+        sess_str = str(session_obj.get("session_string") or "").strip() or None
+        peers = session_obj.get("peers")
+        return sess_str, peers if isinstance(peers, list) else []
+    except Exception as exc:
+        print(f"Worker session fetch failed: {exc}")
+        return None, []
+
+
+async def _restore_peers_from_session(client: Client, peers: list) -> int:
+    """Populate Pyrogram's in-memory SQLite peer cache from persisted D1 rows."""
+    rows: list[tuple[int, int, str, Optional[str], Optional[str]]] = []
+    for item in peers:
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        with contextlib.suppress(Exception):
+            pid = int(item[0])
+            access_hash = int(item[1])
+            ptype = str(item[2])
+            uname = item[3] if len(item) > 3 and item[3] else None
+            phone = item[4] if len(item) > 4 and item[4] else None
+            rows.append((pid, access_hash, ptype, uname, phone))
+            if uname and isinstance(uname, str):
+                KNOWN_CHAT_USERNAMES[pid] = uname
+    if not rows:
+        return 0
+    try:
+        await client.storage.update_peers(rows)
+        _last_synced_peer_ids.update(r[0] for r in rows)
+        return len(rows)
+    except Exception as exc:
+        print(f"Peer restore failed: {exc}")
+        return 0
+
+
+async def _sync_worker_session(client: Optional[Client] = None, force: bool = False) -> bool:
+    """Persist current Pyrogram session string & cached MTProto peers into Cloudflare D1."""
+    global _last_synced_peer_ids
+    if not _is_webhook_mode():
+        return False
+    target = client or bot
+    if target is None or not getattr(target, "is_connected", False):
+        return False
+    async with _session_sync_lock:
+        try:
+            conn = getattr(target.storage, "conn", None)
+            if conn is None:
+                return False
+            rows = conn.execute(
+                "SELECT id, access_hash, type, username, phone_number FROM peers"
+            ).fetchall()
+            peers = [[r[0], r[1], r[2], r[3], r[4]] for r in rows]
+            peer_ids = {int(r[0]) for r in rows}
+            if not force and peer_ids == _last_synced_peer_ids:
+                return True
+            sess_str = await target.export_session_string()
+            resp = await _get_http_client().post(
+                f"{WAKE_WORKER_URL}/internal/session/{WORKER_BOT_SLUG}",
+                headers=_worker_headers(),
+                json={"session_string": sess_str, "peers": peers},
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                _last_synced_peer_ids = peer_ids
+                return True
+        except Exception as exc:
+            print(f"Worker session sync failed: {exc}")
+        return False
+
+
+def _schedule_session_sync(delay: float = 2.0, force: bool = False) -> None:
+    """Debounce MTProto peer cache persistence after updates."""
+    global _session_sync_task
+    if not _is_webhook_mode():
+        return
+    if _session_sync_task and not _session_sync_task.done():
+        return
+
+    async def _debounced() -> None:
+        await asyncio.sleep(delay)
+        await _sync_worker_session(force=force)
+
+    _session_sync_task = _spawn_task(_debounced())
+
+
+async def _warm_mtproto_peer(client: Optional[Client], chat_id: int) -> bool:
+    """Ensure Pyrogram knows the target peer access_hash, resolving @username when cached."""
+    if client is None or not getattr(client, "is_connected", False):
+        return False
+    try:
+        await client.resolve_peer(chat_id)
+        return True
+    except Exception:
+        pass
+    username = KNOWN_CHAT_USERNAMES.get(int(chat_id))
+    if username:
+        try:
+            await client.resolve_peer(username)
+            _schedule_session_sync(delay=1.0, force=True)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+async def _edit_wake_notices_alive(notices: list[dict], fallback_count: int) -> list[int]:
+    """Update Worker's 'Starting bot...' offline placeholder messages to 'Bot is Alive & Ready!'."""
+    edited_chats: list[int] = []
+    if not BOT_TOKEN:
+        return edited_chats
+    http_cli = _get_http_client()
+    for notice in notices:
+        if not isinstance(notice, dict):
+            continue
+        with contextlib.suppress(Exception):
+            cid = int(notice["chat_id"])
+            mid = int(notice["message_id"])
+            qcnt = max(1, int(notice.get("queued_count") or fallback_count or 1))
+            _remember_alive_chat(cid)
+            alive_notice = (
+                "🟢 <b>Bot is Alive &amp; Ready!</b>\n\n"
+                f"⚡ Starting <code>{qcnt}</code> queued task(s) now..."
+            )
+            await bot_api_call(
+                http_cli,
+                BOT_TOKEN,
+                "editMessageText",
+                {
+                    "chat_id": cid,
+                    "message_id": mid,
+                    "text": alive_notice,
+                    "parse_mode": "HTML",
+                    "link_preview_options": {"is_disabled": True},
+                    "disable_web_page_preview": True,
+                },
+            )
+            if cid not in edited_chats:
+                edited_chats.append(cid)
+    return edited_chats
+
+
+async def _fetch_and_drain_pending(max_rounds: int = 3) -> tuple[int, list[int]]:
+    """Fetch queued Telegram updates & wake notices from Cloudflare D1 and execute them in order."""
+    if not _is_webhook_mode():
+        return 0, []
+    total_updates = 0
+    notice_chats: list[int] = []
+    http_cli = _get_http_client()
+    for _ in range(max_rounds):
+        try:
+            resp = await http_cli.get(
+                f"{WAKE_WORKER_URL}/internal/pending/{WORKER_BOT_SLUG}",
+                headers=_worker_headers(),
+                timeout=12.0,
+            )
+            if resp.status_code != 200:
+                break
+            data = resp.json()
+        except Exception as exc:
+            print(f"Pending D1 drain fetch failed: {exc}")
+            break
+
+        updates = data.get("updates") or []
+        notices = data.get("notices") or []
+        if not updates and not notices:
+            break
+
+        if notices:
+            edited = await _edit_wake_notices_alive(notices, len(updates))
+            for cid in edited:
+                if cid not in notice_chats:
+                    notice_chats.append(cid)
+
+        for upd in updates:
+            if not isinstance(upd, dict):
+                continue
+            total_updates += 1
+            await _process_webhook_update(upd, spawn_jobs=False)
+            await asyncio.sleep(0.05)
+
+        if not updates:
+            break
+    return total_updates, notice_chats
+
+
 async def _stream_download_progress(
     status_msg: Optional[Message],
     dl_state: dict,
@@ -649,11 +1150,18 @@ async def _stream_download_progress(
         total = dl_state.get("total", 0)
         speed = dl_state.get("speed", 0.0)
         eta = dl_state.get("eta", 0)
+        live_label = label
+        hook_res = int(dl_state.get("resolution") or 0)
+        if hook_res >= 144 and live_label.endswith(("MP4 Video", "WEBM Video")):
+            ext_part = "WEBM" if "WEBM" in live_label else "MP4"
+            prefix_part = re.match(r"^(#\d+\s+|\[\d+/\d+\]\s+)", live_label)
+            p_str = prefix_part.group(1) if prefix_part else ""
+            live_label = f"{p_str}{_human_res_label(hook_res)} {ext_part}"
         ctx = _format_job_context(job.target_title or str(dl_state.get("title") or ""), job.target_url)
         ctx_block = f"{ctx}\n" if ctx else ""
 
         if stage == "processing":
-            text = f"🔧 **Processing / converting ({label})...**\n{ctx}".rstrip()
+            text = f"🔧 **Processing / converting ({live_label})...**\n{ctx}".rstrip()
         elif total > 0:
             pct = (downloaded / total) * 100.0
             meta_parts = [f"{format_bytes(downloaded)} / {format_bytes(total)}"]
@@ -662,7 +1170,7 @@ async def _stream_download_progress(
             if eta > 0:
                 meta_parts.append(f"ETA {eta}s")
             text = (
-                f"📥 **Downloading ({label})...**\n"
+                f"📥 **Downloading ({live_label})...**\n"
                 f"{ctx_block}"
                 f"{generate_progress_bar(pct)}\n"
                 + " · ".join(meta_parts)
@@ -670,7 +1178,7 @@ async def _stream_download_progress(
         else:
             speed_txt = f" · {format_bytes(speed)}/s" if speed > 0 else ""
             text = (
-                f"📥 **Downloading ({label})...**\n"
+                f"📥 **Downloading ({live_label})...**\n"
                 f"{ctx_block}"
                 f"Downloaded: {format_bytes(downloaded)}{speed_txt}"
             )
@@ -721,8 +1229,106 @@ async def _run_cancellable_upload(coro, cancel_async: asyncio.Event):
             cancel_task.cancel()
 
 
+async def _send_media_resilient(
+    client: Optional[Client],
+    chat_id: int,
+    result,
+    caption: str,
+    file_size: int,
+    upload_progress,
+    cancel_async: asyncio.Event,
+) -> None:
+    """Upload media via Pyrogram MTProto (up to 2 GB), warming cold peers or falling back to Bot API (<=50 MB)."""
+    active_client = client if (client is not None and getattr(client, "is_connected", False)) else bot
+    wait_deadline = time.monotonic() + 20.0
+    while (active_client is None or not getattr(active_client, "is_connected", False)) and time.monotonic() < wait_deadline:
+        if cancel_async.is_set():
+            raise JobCancelledError("Cancelled by user.")
+        if bot_start_task is None or bot_start_task.done():
+            _schedule_bot_start()
+        await asyncio.sleep(0.5)
+        active_client = client if (client is not None and getattr(client, "is_connected", False)) else bot
+
+    thumb = result.thumb_path if (result.thumb_path and os.path.exists(result.thumb_path)) else None
+
+    async def _send_via_bot_api() -> None:
+        await _run_cancellable_upload(
+            bot_api_send_media_under_50mb(
+                _get_http_client(),
+                BOT_TOKEN or "",
+                chat_id,
+                result.filepath,
+                caption,
+                is_audio=bool(result.is_audio),
+                title=result.title or "",
+                duration=result.duration,
+                width=result.width,
+                height=result.height,
+                thumb_path=thumb,
+            ),
+            cancel_async,
+        )
+
+    if active_client is None or not getattr(active_client, "is_connected", False):
+        if file_size <= BOT_API_UPLOAD_FALLBACK_BYTES and BOT_TOKEN:
+            await _send_via_bot_api()
+            return
+        raise RuntimeError("Telegram client not connected yet for >50 MB upload. Please wait a few seconds and retry.")
+
+    def _build_mtproto_coro():
+        if result.is_audio:
+            audio_kwargs: dict = {
+                "chat_id": chat_id,
+                "audio": result.filepath,
+                "title": result.title,
+                "caption": caption,
+                "progress": upload_progress,
+            }
+            if result.duration > 0:
+                audio_kwargs["duration"] = result.duration
+            if thumb:
+                audio_kwargs["thumb"] = thumb
+            return active_client.send_audio(**audio_kwargs)
+
+        video_kwargs: dict = {
+            "chat_id": chat_id,
+            "video": result.filepath,
+            "file_name": _safe_video_filename(result.title),
+            "caption": caption,
+            "supports_streaming": True,
+            "progress": upload_progress,
+        }
+        if result.duration > 0:
+            video_kwargs["duration"] = result.duration
+        if result.width > 0:
+            video_kwargs["width"] = result.width
+        if result.height > 0:
+            video_kwargs["height"] = result.height
+        if thumb:
+            video_kwargs["thumb"] = thumb
+        return active_client.send_video(**video_kwargs)
+
+    try:
+        await _run_cancellable_upload(_build_mtproto_coro(), cancel_async)
+        return
+    except PeerIdInvalid:
+        if await _warm_mtproto_peer(active_client, chat_id):
+            try:
+                await _run_cancellable_upload(_build_mtproto_coro(), cancel_async)
+                return
+            except PeerIdInvalid:
+                pass
+        if file_size <= BOT_API_UPLOAD_FALLBACK_BYTES and BOT_TOKEN:
+            await _send_via_bot_api()
+            return
+        raise RuntimeError(
+            "Telegram needs one message from you while the bot is Online to cache this chat for >50 MB uploads. "
+            "Send /alive once and retry this link."
+        )
+
+
 async def execute_download(
-    client: Client,
+    client: Optional[Client],
     chat_id: int,
     url: str,
     video_id: Optional[str],
@@ -826,6 +1432,11 @@ async def execute_download(
 
             if result.title and not job.target_title:
                 job.target_title = result.title
+            if not result.is_audio and result.width > 0 and result.height > 0:
+                actual_q = _format_quality_label(result.width, result.height, quality)
+                if display_label.endswith(("MP4 Video", "WEBM Video")):
+                    ext_part = "WEBM" if "WEBM" in display_label else "MP4"
+                    display_label = f"{item_prefix}{actual_q} {ext_part}"
             file_size = os.path.getsize(result.filepath)
             if file_size > MAX_TELEGRAM_UPLOAD_BYTES:
                 await _safe_edit(
@@ -853,7 +1464,10 @@ async def execute_download(
 
                 async def upload_progress(current: int, total: int) -> None:
                     if job.is_cancelled():
-                        client.stop_transmission()
+                        stop_cli = client if (client is not None and getattr(client, "is_connected", False)) else bot
+                        if stop_cli is not None:
+                            with contextlib.suppress(Exception):
+                                stop_cli.stop_transmission()
                         return
                     now = time.time()
                     if now - last_upload_time[0] < 2.5 and current < total:
@@ -885,38 +1499,19 @@ async def execute_download(
 
                 if result.is_audio:
                     caption = _build_media_caption(result.title, "MP3 (192kbps)", file_size, is_audio=True)
-                    audio_kwargs: dict = {
-                        "chat_id": chat_id,
-                        "audio": result.filepath,
-                        "title": result.title,
-                        "caption": caption,
-                        "progress": upload_progress,
-                    }
-                    if result.duration > 0:
-                        audio_kwargs["duration"] = result.duration
-                    if result.thumb_path and os.path.exists(result.thumb_path):
-                        audio_kwargs["thumb"] = result.thumb_path
-                    await _run_cancellable_upload(client.send_audio(**audio_kwargs), job.cancel_async)
                 else:
                     quality_text = _format_quality_label(result.width, result.height, quality)
                     caption = _build_media_caption(result.title, quality_text, file_size, is_audio=False)
-                    video_kwargs: dict = {
-                        "chat_id": chat_id,
-                        "video": result.filepath,
-                        "file_name": _safe_video_filename(result.title),
-                        "caption": caption,
-                        "supports_streaming": True,
-                        "progress": upload_progress,
-                    }
-                    if result.duration > 0:
-                        video_kwargs["duration"] = result.duration
-                    if result.width > 0:
-                        video_kwargs["width"] = result.width
-                    if result.height > 0:
-                        video_kwargs["height"] = result.height
-                    if result.thumb_path and os.path.exists(result.thumb_path):
-                        video_kwargs["thumb"] = result.thumb_path
-                    await _run_cancellable_upload(client.send_video(**video_kwargs), job.cancel_async)
+
+                await _send_media_resilient(
+                    client=client,
+                    chat_id=chat_id,
+                    result=result,
+                    caption=caption,
+                    file_size=file_size,
+                    upload_progress=upload_progress,
+                    cancel_async=job.cancel_async,
+                )
             finally:
                 upload_semaphore.release()
         finally:
@@ -978,7 +1573,7 @@ async def execute_download(
 
 
 async def execute_playlist_download(
-    client: Client,
+    client: Optional[Client],
     chat_id: int,
     playlist_info: PlaylistInfo,
     range_str: Optional[str],
@@ -1068,387 +1663,562 @@ async def execute_playlist_download(
         pl_job.cleanup()
 
 
-def _create_bot_client() -> Client:
-    """Create and configure the Pyrogram Client with parallel uploads and all handlers."""
-    client = Client(
-        "my_bot",
-        api_id=int(API_ID),
-        api_hash=API_HASH,
-        bot_token=BOT_TOKEN,
-        in_memory=True,
-        max_concurrent_transmissions=MAX_PARALLEL_UPLOADS,
+async def _handle_start_cmd(cli: Optional[Client], message) -> None:
+    if message.chat:
+        _remember_alive_chat(message.chat.id)
+    cookie_state = get_cookie_source_label()
+    await _safe_reply(
+        message,
+        "👋 **YouTube Downloader Bot (yt-dlp)**\n\n"
+        "Send any YouTube video or playlist link and choose quality (**up to 4K/8K**), "
+        "format (**MP4 / WEBM / MP3**), or use quick commands.\n"
+        "⚡ **Unlimited queue**, **2 parallel downloads + 2 parallel uploads**, "
+        "**multi-line batches**, **playlist ranges** (`41-60`), instant **Cancel**, "
+        "and always **streamable MP4** with **Title + Quality + Size**.\n\n"
+        "**Quick commands:**\n"
+        "• `https://youtu.be/... -q 1080p`\n"
+        "• `https://youtu.be/... -q 480p webm` (or `-q 480w`)\n"
+        "• `https://youtu.be/... -q 1080p webm` (or `-q 1080w`)\n"
+        "• `https://youtube.com/playlist?list=... 41-60 -q 1080p webm`\n"
+        "• `/alive` — check if bot is awake & ready\n"
+        "• `/queue` — check active & queued tasks\n"
+        "• `/notify on` / `/notify off` — wake-up alive alerts\n"
+        f"🍪 Cookies: `{cookie_state}`",
     )
 
-    @client.on_message(filters.command("start"))
-    async def start_cmd(cli: Client, message: Message) -> None:
-        cookie_state = get_cookie_source_label()
-        await _safe_reply(
-            message,
-            "👋 **YouTube Downloader Bot (yt-dlp)**\n\n"
-            "Send any YouTube video or playlist link and choose quality (**up to 4K/8K**), "
-            "format (**MP4 / WEBM / MP3**), or use quick commands.\n"
-            "⚡ **Unlimited queue**, **2 parallel downloads + 2 parallel uploads**, "
-            "**multi-line batches**, **playlist ranges** (`41-60`), instant **Cancel**, "
-            "and always **streamable MP4** with **Title + Quality + Size**.\n\n"
-            "**Quick commands:**\n"
-            "• `https://youtu.be/... -q 1080p`\n"
-            "• `https://youtu.be/... -q 480p webm` (or `-q 480w`)\n"
-            "• `https://youtu.be/... -q 1080p webm` (or `-q 1080w`)\n"
-            "• `https://youtube.com/playlist?list=... 41-60 -q 1080p webm`\n"
-            "• `/queue` — check active & queued tasks\n"
-            f"🍪 Cookies: `{cookie_state}`",
-        )
 
-    @client.on_message(filters.command(["queue", "status"]))
-    async def queue_cmd(cli: Client, message: Message) -> None:
-        active_dl = MAX_PARALLEL_DOWNLOADS - download_semaphore._value
-        active_ul = MAX_PARALLEL_UPLOADS - upload_semaphore._value
-        active_disk = MAX_BUFFERED_DISK_JOBS - disk_slots._value
-        free_mb = shutil.disk_usage(WORK_ROOT).free // (1024 * 1024)
-        await _safe_reply(
-            message,
-            "📊 **Queue & Pipeline Status**\n\n"
-            f"• Active Downloads: `{active_dl} / {MAX_PARALLEL_DOWNLOADS}`\n"
-            f"• Active Uploads: `{active_ul} / {MAX_PARALLEL_UPLOADS}`\n"
-            f"• Disk Pipeline Slots: `{active_disk} / {MAX_BUFFERED_DISK_JOBS}`\n"
-            f"• Total Active/Queued Tasks: `{len(ACTIVE_JOBS)}`\n"
-            f"• Disk Free: `{free_mb} MB`\n"
-            f"• Cookies: `{get_cookie_source_label()}`",
-        )
+async def _handle_alive_cmd(cli: Optional[Client], message) -> None:
+    if message.chat:
+        _remember_alive_chat(message.chat.id)
+    await _safe_reply(
+        message,
+        _build_alive_message(reason="wake"),
+        parse_mode=enums.ParseMode.HTML,
+    )
 
-    @client.on_message(filters.text & filters.regex(r"(youtube\.com|youtu\.be)"))
-    async def process_video(cli: Client, message: Message) -> None:
-        items = _parse_batch_requests(message.text or "")
-        if not items:
-            await _safe_reply(message, "❌ Could not extract a YouTube video or playlist ID from that link.")
-            return
 
-        async def _handle_item(
-            item: BatchItem,
-            status_msg: Optional[Message],
-            job: JobControl,
-            total_items: int,
-            pos: int,
-        ) -> None:
-            if item.kind == "playlist":
-                work_dir = _make_work_dir("yt_pl")
-                try:
-                    pl_info = await asyncio.to_thread(
-                        inspect_playlist_entries,
-                        item.url,
-                        item.range_str,
-                        work_dir,
-                        job.cancel_thread,
-                    )
-                except JobCancelledError:
-                    job.cleanup()
-                    await _safe_edit(
-                        status_msg,
-                        _format_cancel_notice("🛑 **Playlist fetch cancelled**", url=item.url),
-                        retry_on_flood=True,
-                    )
-                    return
-                except Exception as exc:
-                    job.cleanup()
-                    if job.is_cancelled():
-                        await _safe_edit(
-                            status_msg,
-                            _format_cancel_notice("🛑 **Playlist fetch cancelled**", url=item.url),
-                            retry_on_flood=True,
-                        )
-                        return
-                    err = str(exc)
-                    if len(err) > 700:
-                        err = err[:700] + "..."
-                    await _safe_edit(status_msg, f"❌ **Failed to fetch playlist:**\n`{err}`", retry_on_flood=True)
-                    return
-                finally:
-                    shutil.rmtree(work_dir, ignore_errors=True)
+async def _handle_notify_cmd(cli: Optional[Client], message) -> None:
+    if not message.chat:
+        return
+    arg = (message.text or "").split(None, 1)
+    choice = arg[1].strip().lower() if len(arg) > 1 else "on"
+    if choice in ("off", "stop", "0", "false"):
+        _set_chat_alive_pref(message.chat.id, enabled=False)
+        await _safe_reply(message, "🔕 Wake-up alive alerts turned **OFF** for this chat.")
+    else:
+        _set_chat_alive_pref(message.chat.id, enabled=True)
+        await _safe_reply(message, "🔔 Wake-up alive alerts turned **ON** for this chat.")
 
-                if job.is_cancelled():
-                    job.cleanup()
-                    await _safe_edit(
-                        status_msg,
-                        _format_cancel_notice("🛑 **Playlist fetch cancelled**", url=item.url),
-                        retry_on_flood=True,
-                    )
-                    return
 
-                if not pl_info.entries:
-                    job.cleanup()
-                    rng_msg = f" for range `{item.range_str}`" if item.range_str else ""
-                    await _safe_edit(status_msg, f"❌ No downloadable videos found in playlist{rng_msg}.", retry_on_flood=True)
-                    return
+async def _handle_queue_cmd(cli: Optional[Client], message) -> None:
+    active_dl = MAX_PARALLEL_DOWNLOADS - download_semaphore._value
+    active_ul = MAX_PARALLEL_UPLOADS - upload_semaphore._value
+    active_disk = MAX_BUFFERED_DISK_JOBS - disk_slots._value
+    free_mb = shutil.disk_usage(WORK_ROOT).free // (1024 * 1024)
+    await _safe_reply(
+        message,
+        "📊 **Queue & Pipeline Status**\n\n"
+        f"• Active Downloads: `{active_dl} / {MAX_PARALLEL_DOWNLOADS}`\n"
+        f"• Active Uploads: `{active_ul} / {MAX_PARALLEL_UPLOADS}`\n"
+        f"• Disk Pipeline Slots: `{active_disk} / {MAX_BUFFERED_DISK_JOBS}`\n"
+        f"• Total Active/Queued Tasks: `{len(ACTIVE_JOBS)}`\n"
+        f"• Disk Free: `{free_mb} MB`\n"
+        f"• Cookies: `{get_cookie_source_label()}`",
+    )
 
-                if item.spec:
-                    quality, mode, label = item.spec
-                    await execute_playlist_download(
-                        cli,
-                        message.chat.id,
-                        pl_info,
-                        item.range_str,
-                        status_msg,
-                        quality=quality,
-                        mode=mode,
-                        label=label,
-                        pl_job=job,
-                        playlist_url=item.url,
-                    )
-                    return
 
-                job.cleanup()
-                pl_key = uuid.uuid4().hex[:8]
-                if len(PENDING_PLAYLISTS) >= 500:
-                    PENDING_PLAYLISTS.pop(next(iter(PENDING_PLAYLISTS)))
-                PENDING_PLAYLISTS[pl_key] = (pl_info, item.range_str, item.url)
-                range_label = item.range_str or f"1-{len(pl_info.entries)}"
-                await _safe_edit(
-                    status_msg,
-                    f"{_format_job_context(pl_info.title, item.url, icon='📑')}\n"
-                    f"🎯 Range: `{range_label}` · Found `{len(pl_info.entries)}` videos\n\n"
-                    "Choose quality & format for all selected videos:",
-                    reply_markup=build_playlist_keyboard(pl_key),
-                    retry_on_flood=True,
-                )
-                return
+async def _handle_video_message(cli: Optional[Client], message) -> None:
+    if message.chat:
+        _remember_alive_chat(message.chat.id)
+    items = _parse_batch_requests(message.text or "")
+    if not items:
+        await _safe_reply(message, "❌ Could not extract a YouTube video or playlist ID from that link.")
+        return
 
-            item_prefix = f"[{pos}/{total_items}] " if total_items > 1 else ""
-            if item.spec:
-                quality, mode, label = item.spec
-                await execute_download(
-                    cli,
-                    message.chat.id,
-                    item.url,
-                    item.item_id,
-                    status_msg,
-                    label=label,
-                    quality=quality,
-                    mode=mode,
-                    item_prefix=item_prefix,
-                    job=job,
-                )
-                return
-
-            work_dir = _make_work_dir("yt_info")
+    async def _handle_item(
+        item: BatchItem,
+        status_msg: Optional[Message],
+        job: JobControl,
+        total_items: int,
+        pos: int,
+    ) -> None:
+        if item.kind == "playlist":
+            work_dir = _make_work_dir("yt_pl")
             try:
-                formats_info = await asyncio.to_thread(
-                    inspect_video_formats,
+                pl_info = await asyncio.to_thread(
+                    inspect_playlist_entries,
                     item.url,
+                    item.range_str,
                     work_dir,
                     job.cancel_thread,
                 )
-                if job.is_cancelled():
-                    await _safe_edit(
-                        status_msg,
-                        _format_cancel_notice("🛑 **Cancelled**", url=item.url),
-                        retry_on_flood=True,
-                    )
-                    return
-                keyboard = build_dynamic_keyboard(formats_info)
-                dur_str = format_duration(formats_info.duration)
-                await _safe_edit(
-                    status_msg,
-                    f"{_format_job_context(formats_info.title, item.url, icon='🎬')}\n"
-                    f"⏱ Duration: `{dur_str}`\n\n"
-                    "Choose quality & format:",
-                    reply_markup=keyboard,
-                    retry_on_flood=True,
-                )
             except JobCancelledError:
+                job.cleanup()
                 await _safe_edit(
                     status_msg,
-                    _format_cancel_notice("🛑 **Cancelled**", url=item.url),
+                    _format_cancel_notice("🛑 **Playlist fetch cancelled**", url=item.url),
                     retry_on_flood=True,
                 )
+                return
             except Exception as exc:
+                job.cleanup()
                 if job.is_cancelled():
                     await _safe_edit(
                         status_msg,
-                        _format_cancel_notice("🛑 **Cancelled**", url=item.url),
+                        _format_cancel_notice("🛑 **Playlist fetch cancelled**", url=item.url),
                         retry_on_flood=True,
                     )
                     return
                 err = str(exc)
                 if len(err) > 700:
                     err = err[:700] + "..."
-                await _safe_edit(status_msg, f"❌ **Failed to fetch video formats:**\n`{err}`", retry_on_flood=True)
+                await _safe_edit(status_msg, f"❌ **Failed to fetch playlist:**\n`{err}`", retry_on_flood=True)
+                return
             finally:
-                job.cleanup()
                 shutil.rmtree(work_dir, ignore_errors=True)
 
-        async def _run_batch() -> None:
-            prepared: list[tuple[BatchItem, Optional[Message], JobControl, int]] = []
-            for idx, item in enumerate(items, start=1):
-                prefix = f"[{idx}/{len(items)}] " if len(items) > 1 else ""
-                job = JobControl.create(target_url=item.url)
-                markup = _build_playlist_cancel_markup(job) if item.kind == "playlist" else _build_cancel_markup(job)
-                if item.kind == "playlist":
-                    rng_txt = f" (`{item.range_str}`)" if item.range_str else ""
-                    status_msg = await _safe_reply(
-                        message,
-                        f"🔍 {prefix}**Fetching playlist items{rng_txt}...**\n🔗 {item.url}",
-                        reply_markup=markup,
-                    )
-                elif item.spec:
-                    _, _, label = item.spec
-                    status_msg = await _safe_reply(
-                        message,
-                        f"⏳ {prefix}Preparing `{label}` download...\n🔗 {item.url}",
-                        reply_markup=markup,
-                    )
-                else:
-                    status_msg = await _safe_reply(
-                        message,
-                        f"🔍 {prefix}**Checking all available qualities & formats...**\n🔗 {item.url}",
-                        reply_markup=markup,
-                    )
-                prepared.append((item, status_msg, job, idx))
+            if job.is_cancelled():
+                job.cleanup()
+                await _safe_edit(
+                    status_msg,
+                    _format_cancel_notice("🛑 **Playlist fetch cancelled**", url=item.url),
+                    retry_on_flood=True,
+                )
+                return
 
-            await asyncio.gather(*(_handle_item(item, sm, jb, len(items), idx) for item, sm, jb, idx in prepared))
+            if not pl_info.entries:
+                job.cleanup()
+                rng_msg = f" for range `{item.range_str}`" if item.range_str else ""
+                await _safe_edit(status_msg, f"❌ No downloadable videos found in playlist{rng_msg}.", retry_on_flood=True)
+                return
 
-        _spawn_task(_run_batch())
+            if item.spec:
+                quality, mode, label = item.spec
+                await execute_playlist_download(
+                    cli,
+                    message.chat.id,
+                    pl_info,
+                    item.range_str,
+                    status_msg,
+                    quality=quality,
+                    mode=mode,
+                    label=label,
+                    pl_job=job,
+                    playlist_url=item.url,
+                )
+                return
+
+            job.cleanup()
+            pl_key = uuid.uuid4().hex[:8]
+            if len(PENDING_PLAYLISTS) >= 500:
+                PENDING_PLAYLISTS.pop(next(iter(PENDING_PLAYLISTS)))
+            PENDING_PLAYLISTS[pl_key] = (pl_info, item.range_str, item.url)
+            range_label = item.range_str or f"1-{len(pl_info.entries)}"
+            await _safe_edit(
+                status_msg,
+                f"{_format_job_context(pl_info.title, item.url, icon='📑')}\n"
+                f"🎯 Range: `{range_label}` · Found `{len(pl_info.entries)}` videos\n\n"
+                "Choose quality & format for all selected videos:",
+                reply_markup=build_playlist_keyboard(pl_key),
+                retry_on_flood=True,
+            )
+            return
+
+        item_prefix = f"[{pos}/{total_items}] " if total_items > 1 else ""
+        if item.spec:
+            quality, mode, label = item.spec
+            await execute_download(
+                cli,
+                message.chat.id,
+                item.url,
+                item.item_id,
+                status_msg,
+                label=label,
+                quality=quality,
+                mode=mode,
+                item_prefix=item_prefix,
+                job=job,
+            )
+            return
+
+        work_dir = _make_work_dir("yt_info")
+        try:
+            formats_info = await asyncio.to_thread(
+                inspect_video_formats,
+                item.url,
+                work_dir,
+                job.cancel_thread,
+            )
+            if job.is_cancelled():
+                await _safe_edit(
+                    status_msg,
+                    _format_cancel_notice("🛑 **Cancelled**", url=item.url),
+                    retry_on_flood=True,
+                )
+                return
+            keyboard = build_dynamic_keyboard(formats_info)
+            dur_str = format_duration(formats_info.duration)
+            await _safe_edit(
+                status_msg,
+                f"{_format_job_context(formats_info.title, item.url, icon='🎬')}\n"
+                f"⏱ Duration: `{dur_str}`\n\n"
+                "Choose quality & format:",
+                reply_markup=keyboard,
+                retry_on_flood=True,
+            )
+        except JobCancelledError:
+            await _safe_edit(
+                status_msg,
+                _format_cancel_notice("🛑 **Cancelled**", url=item.url),
+                retry_on_flood=True,
+            )
+        except Exception as exc:
+            if job.is_cancelled():
+                await _safe_edit(
+                    status_msg,
+                    _format_cancel_notice("🛑 **Cancelled**", url=item.url),
+                    retry_on_flood=True,
+                )
+                return
+            err = str(exc)
+            if len(err) > 700:
+                err = err[:700] + "..."
+            await _safe_edit(status_msg, f"❌ **Failed to fetch video formats:**\n`{err}`", retry_on_flood=True)
+        finally:
+            job.cleanup()
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    async def _run_batch() -> None:
+        prepared: list[tuple[BatchItem, Optional[Message], JobControl, int]] = []
+        for idx, item in enumerate(items, start=1):
+            prefix = f"[{idx}/{len(items)}] " if len(items) > 1 else ""
+            job = JobControl.create(target_url=item.url)
+            markup = _build_playlist_cancel_markup(job) if item.kind == "playlist" else _build_cancel_markup(job)
+            if item.kind == "playlist":
+                rng_txt = f" (`{item.range_str}`)" if item.range_str else ""
+                status_msg = await _safe_reply(
+                    message,
+                    f"🔍 {prefix}**Fetching playlist items{rng_txt}...**\n🔗 {item.url}",
+                    reply_markup=markup,
+                )
+            elif item.spec:
+                _, _, label = item.spec
+                status_msg = await _safe_reply(
+                    message,
+                    f"⏳ {prefix}Preparing `{label}` download...\n🔗 {item.url}",
+                    reply_markup=markup,
+                )
+            else:
+                status_msg = await _safe_reply(
+                    message,
+                    f"🔍 {prefix}**Checking all available qualities & formats...**\n🔗 {item.url}",
+                    reply_markup=markup,
+                )
+            prepared.append((item, status_msg, job, idx))
+
+        await asyncio.gather(*(_handle_item(item, sm, jb, len(items), idx) for item, sm, jb, idx in prepared))
+
+    _spawn_task(_run_batch())
+
+
+async def _handle_cancel_job(cli: Optional[Client], callback_query) -> None:
+    parts = (callback_query.data or "").split("|", 1)
+    job_id = parts[1] if len(parts) == 2 else ""
+    job = ACTIVE_JOBS.get(job_id)
+    if not job:
+        await callback_query.answer("Already finished or cancelled.", show_alert=False)
+        with contextlib.suppress(Exception):
+            await callback_query.message.edit_reply_markup(reply_markup=None)
+        return
+    job.cancel()
+    await callback_query.answer("Cancelling and cleaning up...", show_alert=False)
+    await _safe_edit(
+        callback_query.message,
+        _format_cancel_notice(
+            "🛑 **Cancelling process...**",
+            title=job.target_title,
+            url=job.target_url,
+            footer="🧹 Stopping & cleaning files...",
+            icon="📑" if job.child_jobs else "🎬",
+        ),
+        reply_markup=None,
+    )
+
+
+async def _handle_dismiss_menu(cli: Optional[Client], callback_query) -> None:
+    parts = (callback_query.data or "").split("|", 2)
+    kind = parts[1] if len(parts) > 1 else ""
+    title = ""
+    url = ""
+    if kind == "v" and len(parts) == 3 and parts[2]:
+        url = f"https://www.youtube.com/watch?v={parts[2]}"
+        msg_text = callback_query.message.text or ""
+        first_line = msg_text.splitlines()[0] if msg_text else ""
+        if first_line.startswith("🎬 "):
+            title = first_line[2:].strip()
+    elif kind and kind != "v":
+        saved = PENDING_PLAYLISTS.pop(kind, None)
+        if saved:
+            pl_info, _, pl_url = saved
+            title = pl_info.title
+            url = pl_url
+    await callback_query.answer("Cancelled.")
+    await _safe_edit(
+        callback_query.message,
+        _format_cancel_notice("🛑 **Cancelled**", title=title, url=url, footer=""),
+        reply_markup=None,
+        retry_on_flood=True,
+    )
+
+
+async def _handle_playlist_quality_selected(cli: Optional[Client], callback_query) -> None:
+    parts = (callback_query.data or "").split("|", 3)
+    if len(parts) != 4:
+        await callback_query.answer("Invalid selection.", show_alert=True)
+        return
+
+    _, pl_key, quality, mode = parts
+    saved = PENDING_PLAYLISTS.pop(pl_key, None)
+    if not saved:
+        await callback_query.answer("Playlist session expired. Please resend the link.", show_alert=True)
+        return
+
+    pl_info, range_str, pl_url = saved
+    res_name = _human_res_label(int(quality)) if str(quality).isdigit() else "MP3 Audio"
+    label = "MP3 Audio" if mode == "mp3" else f"{res_name} {'WEBM' if mode == 'webm' else 'MP4'}"
+    pl_job = JobControl.create(target_url=pl_url, target_title=pl_info.title)
+    await callback_query.answer(f"Starting playlist ({label})...")
+    _spawn_task(
+        execute_playlist_download(
+            cli,
+            callback_query.message.chat.id,
+            pl_info,
+            range_str,
+            callback_query.message,
+            quality=quality,
+            mode=mode,
+            label=label,
+            pl_job=pl_job,
+            playlist_url=pl_url,
+        )
+    )
+
+
+async def _handle_quality_selected(cli: Optional[Client], callback_query) -> None:
+    parts = (callback_query.data or "").split("|", 3)
+    if len(parts) != 4:
+        await callback_query.answer("Invalid selection.", show_alert=True)
+        return
+
+    _, video_id, format_id, mode = parts
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    resolved_quality, label = _resolve_button_selection(
+        getattr(callback_query.message, "reply_markup", None),
+        callback_query.data or "",
+        video_id,
+        format_id,
+        mode,
+    )
+
+    msg_text = callback_query.message.text or ""
+    first_line = msg_text.splitlines()[0] if msg_text else ""
+    title = first_line[2:].strip() if first_line.startswith("🎬 ") else ""
+
+    job = JobControl.create(target_url=url, target_title=title)
+    await callback_query.answer(f"Starting {label}...")
+    ctx = _format_job_context(title, url)
+    status_msg = callback_query.message
+    await _safe_edit(
+        status_msg,
+        f"⏳ Preparing `{label}` download...\n{ctx}",
+        reply_markup=_build_cancel_markup(job),
+        retry_on_flood=True,
+    )
+    _spawn_task(
+        execute_download(
+            cli,
+            callback_query.message.chat.id,
+            url,
+            video_id,
+            status_msg,
+            label=label,
+            quality=resolved_quality,
+            format_id=format_id,
+            mode=mode,
+            job=job,
+        )
+    )
+
+
+async def _dispatch_message(cli: Optional[Client], message) -> None:
+    """Route incoming Telegram messages (Pyrogram MTProto or Bot API Webhook)."""
+    _record_known_username(message)
+    if getattr(message, "chat", None):
+        _remember_alive_chat(message.chat.id)
+    text = (getattr(message, "text", None) or "").strip()
+    if not text:
+        return
+    if text.startswith("/"):
+        cmd = text.split(None, 1)[0].split("@", 1)[0].lstrip("/").lower()
+        if cmd == "start":
+            await _handle_start_cmd(cli, message)
+            return
+        if cmd in ("alive", "ping"):
+            await _handle_alive_cmd(cli, message)
+            return
+        if cmd == "notify":
+            await _handle_notify_cmd(cli, message)
+            return
+        if cmd in ("queue", "status"):
+            await _handle_queue_cmd(cli, message)
+            return
+    if re.search(r"(youtube\.com|youtu\.be)", text, re.IGNORECASE):
+        await _handle_video_message(cli, message)
+
+
+async def _dispatch_callback(cli: Optional[Client], callback_query) -> None:
+    """Route inline keyboard callbacks (Pyrogram MTProto or Bot API Webhook)."""
+    _record_known_username(callback_query)
+    if getattr(getattr(callback_query, "message", None), "chat", None):
+        _remember_alive_chat(callback_query.message.chat.id)
+    data = getattr(callback_query, "data", "") or ""
+    if data.startswith("cancel|"):
+        await _handle_cancel_job(cli, callback_query)
+    elif data.startswith("dismiss|"):
+        await _handle_dismiss_menu(cli, callback_query)
+    elif data.startswith("pl|"):
+        await _handle_playlist_quality_selected(cli, callback_query)
+    elif data.startswith("dl|"):
+        await _handle_quality_selected(cli, callback_query)
+
+
+async def _process_webhook_update(update: dict, spawn_jobs: bool = True) -> bool:
+    """Deduplicate and execute a raw Telegram webhook update via Bot API + Pyrogram uploader."""
+    if not BOT_TOKEN:
+        return False
+    raw_uid = update.get("update_id")
+    if raw_uid is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            if not await _mark_update_seen(int(raw_uid)):
+                return False
+
+    kind, obj = parse_webhook_update(update, BOT_TOKEN, _get_http_client())
+    if kind == "message" and obj is not None:
+        if spawn_jobs:
+            _spawn_task(_dispatch_message(bot, obj))
+        else:
+            await _dispatch_message(bot, obj)
+        return True
+    if kind == "callback_query" and obj is not None:
+        if spawn_jobs:
+            _spawn_task(_dispatch_callback(bot, obj))
+        else:
+            await _dispatch_callback(bot, obj)
+        return True
+    return False
+
+
+def _create_bot_client(session_string: Optional[str] = None) -> Client:
+    """Create Pyrogram Client: passive peer-caching in webhook mode, full handlers in polling mode."""
+    kwargs: dict = {
+        "api_id": int(API_ID),
+        "api_hash": API_HASH,
+        "bot_token": BOT_TOKEN,
+        "in_memory": True,
+        "max_concurrent_transmissions": MAX_PARALLEL_UPLOADS,
+    }
+    if session_string:
+        kwargs["session_string"] = session_string
+    client = Client("my_bot", **kwargs)
+
+    if _is_webhook_mode():
+        @client.on_raw_update()
+        async def _capture_raw_peers(cli: Client, update, users, chats) -> None:
+            if users or chats:
+                _schedule_session_sync(delay=2.0)
+
+        return client
+
+    @client.on_message(filters.command("start"))
+    async def start_cmd(cli: Client, message: Message) -> None:
+        await _handle_start_cmd(cli, message)
+
+    @client.on_message(filters.command(["alive", "ping"]))
+    async def alive_cmd(cli: Client, message: Message) -> None:
+        await _handle_alive_cmd(cli, message)
+
+    @client.on_message(filters.command("notify"))
+    async def notify_cmd(cli: Client, message: Message) -> None:
+        await _handle_notify_cmd(cli, message)
+
+    @client.on_message(filters.command(["queue", "status"]))
+    async def queue_cmd(cli: Client, message: Message) -> None:
+        await _handle_queue_cmd(cli, message)
+
+    @client.on_message(filters.text & filters.regex(r"(youtube\.com|youtu\.be)"))
+    async def process_video(cli: Client, message: Message) -> None:
+        await _handle_video_message(cli, message)
 
     @client.on_callback_query(filters.regex(r"^cancel\|"))
     async def on_cancel_job(cli: Client, callback_query: CallbackQuery) -> None:
-        parts = (callback_query.data or "").split("|", 1)
-        job_id = parts[1] if len(parts) == 2 else ""
-        job = ACTIVE_JOBS.get(job_id)
-        if not job:
-            await callback_query.answer("Already finished or cancelled.", show_alert=False)
-            with contextlib.suppress(Exception):
-                await callback_query.message.edit_reply_markup(reply_markup=None)
-            return
-        job.cancel()
-        await callback_query.answer("Cancelling and cleaning up...", show_alert=False)
-        await _safe_edit(
-            callback_query.message,
-            _format_cancel_notice(
-                "🛑 **Cancelling process...**",
-                title=job.target_title,
-                url=job.target_url,
-                footer="🧹 Stopping & cleaning files...",
-                icon="📑" if job.child_jobs else "🎬",
-            ),
-            reply_markup=None,
-        )
+        await _handle_cancel_job(cli, callback_query)
 
     @client.on_callback_query(filters.regex(r"^dismiss\|"))
     async def on_dismiss_menu(cli: Client, callback_query: CallbackQuery) -> None:
-        parts = (callback_query.data or "").split("|", 2)
-        kind = parts[1] if len(parts) > 1 else ""
-        title = ""
-        url = ""
-        if kind == "v" and len(parts) == 3 and parts[2]:
-            url = f"https://www.youtube.com/watch?v={parts[2]}"
-            msg_text = callback_query.message.text or ""
-            first_line = msg_text.splitlines()[0] if msg_text else ""
-            if first_line.startswith("🎬 "):
-                title = first_line[2:].strip()
-        elif kind and kind != "v":
-            saved = PENDING_PLAYLISTS.pop(kind, None)
-            if saved:
-                pl_info, _, pl_url = saved
-                title = pl_info.title
-                url = pl_url
-        await callback_query.answer("Cancelled.")
-        await _safe_edit(
-            callback_query.message,
-            _format_cancel_notice("🛑 **Cancelled**", title=title, url=url, footer=""),
-            reply_markup=None,
-            retry_on_flood=True,
-        )
+        await _handle_dismiss_menu(cli, callback_query)
 
     @client.on_callback_query(filters.regex(r"^pl\|"))
     async def on_playlist_quality_selected(cli: Client, callback_query: CallbackQuery) -> None:
-        parts = (callback_query.data or "").split("|", 3)
-        if len(parts) != 4:
-            await callback_query.answer("Invalid selection.", show_alert=True)
-            return
-
-        _, pl_key, quality, mode = parts
-        saved = PENDING_PLAYLISTS.pop(pl_key, None)
-        if not saved:
-            await callback_query.answer("Playlist session expired. Please resend the link.", show_alert=True)
-            return
-
-        pl_info, range_str, pl_url = saved
-        res_name = "8K" if quality == "4320" else "4K" if quality == "2160" else "2K" if quality == "1440" else (
-            "MP3" if mode == "mp3" else f"{quality}P"
-        )
-        label = "MP3" if mode == "mp3" else (f"{res_name} WEBM" if mode == "webm" else res_name)
-        pl_job = JobControl.create(target_url=pl_url, target_title=pl_info.title)
-        await callback_query.answer(f"Starting playlist ({label})...")
-        _spawn_task(
-            execute_playlist_download(
-                cli,
-                callback_query.message.chat.id,
-                pl_info,
-                range_str,
-                callback_query.message,
-                quality=quality,
-                mode=mode,
-                label=label,
-                pl_job=pl_job,
-                playlist_url=pl_url,
-            )
-        )
+        await _handle_playlist_quality_selected(cli, callback_query)
 
     @client.on_callback_query(filters.regex(r"^dl\|"))
     async def on_quality_selected(cli: Client, callback_query: CallbackQuery) -> None:
-        parts = (callback_query.data or "").split("|", 3)
-        if len(parts) != 4:
-            await callback_query.answer("Invalid selection.", show_alert=True)
-            return
-
-        _, video_id, format_id, mode = parts
-        url = f"https://www.youtube.com/watch?v={video_id}"
-        display_ext = "MP3" if mode == "mp3" else mode.replace("m", "").upper()
-        label = display_ext if format_id == "best" else f"{display_ext} #{format_id}"
-
-        msg_text = callback_query.message.text or ""
-        first_line = msg_text.splitlines()[0] if msg_text else ""
-        title = first_line[2:].strip() if first_line.startswith("🎬 ") else ""
-
-        job = JobControl.create(target_url=url, target_title=title)
-        await callback_query.answer(f"Starting {display_ext}...")
-        ctx = _format_job_context(title, url)
-        status_msg = await callback_query.message.edit_text(
-            f"⏳ Preparing `{label}` download...\n{ctx}",
-            disable_web_page_preview=True,
-            reply_markup=_build_cancel_markup(job),
-        )
-        _spawn_task(
-            execute_download(
-                cli,
-                callback_query.message.chat.id,
-                url,
-                video_id,
-                status_msg,
-                label=label,
-                format_id=format_id,
-                mode=mode,
-                job=job,
-            )
-        )
+        await _handle_quality_selected(cli, callback_query)
 
     return client
 
 
 async def _start_bot_with_retry() -> None:
-    """Start Pyrogram in the background with FloodWait and transient error backoff."""
+    """Start Pyrogram in the background with FloodWait, session restore, and pending D1 queue drain."""
     global bot
     if not (API_ID and API_HASH and BOT_TOKEN):
         print("WARNING: Telegram credentials not set. Bot will not start.")
+        _pending_drain_done.set()
         return
 
     delay = 5
+    webhook_mode = _is_webhook_mode()
+    if webhook_mode:
+        _pending_drain_done.clear()
+
+    use_saved_session = webhook_mode
     while True:
+        saved_session_str: Optional[str] = None
+        saved_peers: list = []
         try:
             if bot is None:
-                bot = _create_bot_client()
+                if use_saved_session:
+                    saved_session_str, saved_peers = await _fetch_worker_session()
+                bot = _create_bot_client(session_string=saved_session_str)
             if not bot.is_connected:
                 await bot.start()
-                print(f"Telegram bot started successfully! (cookies={get_cookie_source_label()})")
+                if webhook_mode and saved_peers:
+                    restored = await _restore_peers_from_session(bot, saved_peers)
+                    print(f"Restored {restored} cached MTProto peer(s) from D1.")
+                print(
+                    f"Telegram bot started successfully! "
+                    f"(webhook={webhook_mode}, cookies={get_cookie_source_label()})"
+                )
+                if webhook_mode:
+                    if not saved_session_str:
+                        await _sync_worker_session(bot, force=True)
+                    _, notice_chats = await _fetch_and_drain_pending()
+                    await _notify_alive_once(reason="awake", skip_chats=set(notice_chats))
+                    _pending_drain_done.set()
+                    await _fetch_and_drain_pending(max_rounds=1)
+                else:
+                    _pending_drain_done.set()
+                    await _notify_alive_once(reason="awake")
             return
         except FloodWait as fw:
             wait_seconds = int(getattr(fw, "value", 15)) + 1
@@ -1458,6 +2228,12 @@ async def _start_bot_with_retry() -> None:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if use_saved_session and saved_session_str:
+                print(f"Saved session failed ({exc}); retrying with fresh MTProto session...")
+                use_saved_session = False
+                bot = None
+                await asyncio.sleep(1)
+                continue
             print(f"Error starting Telegram bot: {exc}. Retrying in {delay}s...")
             bot = None
             await asyncio.sleep(delay)
@@ -1509,7 +2285,7 @@ async def on_startup() -> None:
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
-    global bot, bot_start_task
+    global bot, bot_start_task, _http_client, _http_client_loop
     for job in list(ACTIVE_JOBS.values()):
         job.cancel()
     if BACKGROUND_TASKS:
@@ -1522,8 +2298,16 @@ async def on_shutdown() -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await bot_start_task
     if bot and bot.is_connected:
+        if _is_webhook_mode():
+            with contextlib.suppress(Exception):
+                await _sync_worker_session(bot)
         with contextlib.suppress(Exception):
             await bot.stop()
+    if _http_client and not _http_client.is_closed:
+        with contextlib.suppress(Exception):
+            await _http_client.aclose()
+    _http_client = None
+    _http_client_loop = None
 
 
 @app.get("/")
@@ -1531,13 +2315,18 @@ async def ping() -> dict:
     """Health and wake-up check endpoint for Blitz."""
     configured = bool(API_ID and API_HASH and BOT_TOKEN)
     connected = bool(bot and bot.is_connected)
+    webhook_mode = _is_webhook_mode()
+    draining = webhook_mode and not _pending_drain_done.is_set()
     if configured and not connected:
         _schedule_bot_start()
     return {
         "status": "awake",
         "bot_configured": configured,
         "bot_connected": connected,
+        "webhook_mode": webhook_mode,
+        "draining": draining,
         "cookies": get_cookie_source_label(),
+        "alive_targets": len(_get_alive_target_chat_ids()),
         "parallel": {
             "max_downloads": MAX_PARALLEL_DOWNLOADS,
             "max_uploads": MAX_PARALLEL_UPLOADS,
@@ -1547,3 +2336,49 @@ async def ping() -> dict:
         },
         "storage": _get_storage_debug(),
     }
+
+
+@app.post("/tg-update")
+async def telegram_webhook_update(request: Request):
+    """Receive a live forwarded Telegram update from the Cloudflare Auto-Wake Worker."""
+    token = (request.headers.get("x-wake-token") or "").strip()
+    if not _verify_wake_token(token):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    try:
+        update = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+    if not isinstance(update, dict):
+        return JSONResponse({"ok": False, "error": "invalid_update"}, status_code=400)
+
+    if _is_webhook_mode() and not _pending_drain_done.is_set():
+        _schedule_bot_start()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(_pending_drain_done.wait(), timeout=2.5)
+        if not _pending_drain_done.is_set():
+            return JSONResponse({"ok": False, "error": "draining"}, status_code=503)
+
+    _spawn_task(_process_webhook_update(update, spawn_jobs=True))
+    return {"ok": True}
+
+
+@app.post("/wake")
+@app.get("/wake")
+async def wake_notify(request: Request):
+    """Send a Telegram 'I'm Alive' alert when poked by the authorized wake worker."""
+    token = (
+        request.headers.get("x-wake-token")
+        or request.query_params.get("token")
+        or ""
+    ).strip()
+    if not _verify_wake_token(token):
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+
+    configured = bool(API_ID and API_HASH and BOT_TOKEN)
+    connected = bool(bot and bot.is_connected)
+    if configured and not connected:
+        _schedule_bot_start()
+        return {"ok": True, "bot_connected": False, "notified": False, "reason": "starting"}
+
+    notified = await _notify_alive_once(reason="wake") if connected else False
+    return {"ok": True, "bot_connected": connected, "notified": notified}
