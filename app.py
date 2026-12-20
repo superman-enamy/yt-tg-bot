@@ -10,6 +10,7 @@ except RuntimeError:
 import contextlib
 import glob
 import hmac
+import html
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import httpx
@@ -112,7 +113,6 @@ download_semaphore = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
 upload_semaphore = asyncio.Semaphore(MAX_PARALLEL_UPLOADS)
 disk_slots = asyncio.Semaphore(MAX_BUFFERED_DISK_JOBS)
 BACKGROUND_TASKS: set[asyncio.Task] = set()
-PENDING_PLAYLISTS: dict[str, tuple[PlaylistInfo, Optional[str], str]] = {}
 FORMAT_LABEL_CACHE: dict[tuple[str, str, str], tuple[str, str]] = {}
 MODE_DISPLAY_EXT = {
     "mp4": "MP4",
@@ -239,6 +239,20 @@ class BatchItem:
     item_id: str
     spec: Optional[tuple[str, str, str]]
     range_str: Optional[str] = None
+    list_only: bool = False
+
+
+@dataclass
+class PendingPlaylistSession:
+    """Interactive playlist menu & multi-select state keyed by pl_key."""
+
+    pl_info: PlaylistInfo
+    range_str: Optional[str]
+    pl_url: str
+    selected_indices: set[int] = field(default_factory=set)
+
+
+PENDING_PLAYLISTS: dict[str, PendingPlaylistSession] = {}
 
 
 def _safe_video_filename(title: str) -> str:
@@ -381,28 +395,41 @@ def _extract_youtube_token(line: str) -> tuple[Optional[str], str]:
     return token, remainder
 
 
+def _parse_list_flag(text: str) -> tuple[bool, str]:
+    """Detect explicit `-l`, `-list`, or `--list` token in a playlist line."""
+    match = re.search(r"(?:^|\s)(?:--list|-list|-l)(?=\s|$)", text or "", re.IGNORECASE)
+    if not match:
+        return False, (text or "").strip()
+    cleaned = ((text or "")[: match.start()] + " " + (text or "")[match.end() :]).strip()
+    return True, re.sub(r"\s+", " ", cleaned)
+
+
 def _parse_batch_requests(text: str) -> list[BatchItem]:
-    """Parse single/multi-line video or playlist requests with optional `-q` and range flags."""
+    """Parse single/multi-line video or playlist requests with optional `-q`, `-list`, and range flags."""
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
     raw_items: list[BatchItem] = []
     default_spec: Optional[tuple[str, str, str]] = None
     default_range: Optional[str] = None
+    default_list = False
 
     for line in lines:
         url_token, non_url_text = _extract_youtube_token(line)
         spec, after_q = _parse_quality_flag(non_url_text)
-        range_str, _ = _parse_range_flag(after_q)
+        list_only, after_list = _parse_list_flag(after_q)
+        range_str, _ = _parse_range_flag(after_list)
 
         if not url_token:
             if spec:
                 default_spec = spec
             if range_str:
                 default_range = range_str
+            if list_only:
+                default_list = True
             continue
 
         pid = extract_playlist_id(url_token)
         vid = extract_video_id(url_token)
-        is_explicit_playlist = bool(pid and ("/playlist" in url_token.lower() or not vid or range_str))
+        is_explicit_playlist = bool(pid and ("/playlist" in url_token.lower() or not vid or range_str or list_only))
         if is_explicit_playlist and pid:
             raw_items.append(
                 BatchItem(
@@ -411,6 +438,7 @@ def _parse_batch_requests(text: str) -> list[BatchItem]:
                     item_id=pid,
                     spec=spec,
                     range_str=range_str,
+                    list_only=list_only,
                 )
             )
         elif vid:
@@ -421,6 +449,7 @@ def _parse_batch_requests(text: str) -> list[BatchItem]:
                     item_id=vid,
                     spec=spec,
                     range_str=range_str,
+                    list_only=list_only,
                 )
             )
 
@@ -428,7 +457,8 @@ def _parse_batch_requests(text: str) -> list[BatchItem]:
     for item in raw_items:
         eff_spec = item.spec or default_spec
         eff_range = item.range_str or default_range
-        if item.kind == "video" and extract_playlist_id(item.url) and eff_range:
+        eff_list = item.list_only or default_list
+        if item.kind == "video" and extract_playlist_id(item.url) and (eff_range or eff_list):
             pid = extract_playlist_id(item.url) or item.item_id
             resolved.append(
                 BatchItem(
@@ -437,6 +467,7 @@ def _parse_batch_requests(text: str) -> list[BatchItem]:
                     item_id=pid,
                     spec=eff_spec,
                     range_str=eff_range,
+                    list_only=eff_list,
                 )
             )
         else:
@@ -447,6 +478,7 @@ def _parse_batch_requests(text: str) -> list[BatchItem]:
                     item_id=item.item_id,
                     spec=eff_spec,
                     range_str=eff_range,
+                    list_only=eff_list,
                 )
             )
     return resolved
@@ -553,21 +585,25 @@ def build_dynamic_keyboard(
 
 
 def build_playlist_mode_keyboard(pl_key: str) -> InlineKeyboardMarkup:
-    """Build top-level 2-option playlist action menu (All One-by-One vs Pick Single Video)."""
+    """Build top-level playlist menu: All (One by One), Individual (multi-select), and Full Episode List."""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📥 Download All (One by One)", callback_data=f"plm|all|{pl_key}")],
-        [InlineKeyboardButton("🎞 Pick Single Video", callback_data=f"plm|pick|{pl_key}|0")],
+        [InlineKeyboardButton("📥 All (One by One)", callback_data=f"plm|all|{pl_key}")],
+        [InlineKeyboardButton("✅ Individual (Pick & Download)", callback_data=f"plm|pick|{pl_key}|0")],
+        [InlineKeyboardButton("📋 Full Episode List (Titles + Links)", callback_data=f"plm|list|{pl_key}")],
         [InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss|{pl_key}")],
     ])
 
 
 def build_playlist_mode_text(pl_info: PlaylistInfo, range_str: Optional[str], pl_url: str) -> str:
-    """Render header and 2-option prompt when a playlist URL is inspected."""
+    """Render header and playlist mode prompt (All vs Individual vs Full List)."""
     range_label = range_str or f"1-{len(pl_info.entries)}"
     return (
         f"{_format_job_context(pl_info.title, pl_url, icon='📑')}\n"
         f"🎯 Range: `{range_label}` · Found `{len(pl_info.entries)}` videos\n\n"
-        "Choose how you want to download this playlist:"
+        "Choose an option:\n"
+        "• **All (One by One)** — download & upload every video in order\n"
+        "• **Individual** — select 1 or multiple videos, then choose quality\n"
+        "• **Full Episode List** — get full hyperlinked YouTube titles + index numbers"
     )
 
 
@@ -577,8 +613,9 @@ def build_playlist_picker_view(
     range_str: Optional[str],
     pl_url: str,
     page: int = 0,
+    selected_indices: Optional[set[int]] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Render a paginated list + clickable buttons to pick one video from a playlist."""
+    """Render a paginated multi-select list + Done button to pick 1 or multiple videos."""
     entries = pl_info.entries
     total = len(entries)
     total_pages = max(1, (total + PLAYLIST_PICK_PAGE_SIZE - 1) // PLAYLIST_PICK_PAGE_SIZE)
@@ -587,20 +624,32 @@ def build_playlist_picker_view(
     end = min(total, start + PLAYLIST_PICK_PAGE_SIZE)
     range_label = range_str or f"1-{total}"
 
+    valid_selected = sorted(i for i in (selected_indices or set()) if 0 <= i < total)
+    sel_count = len(valid_selected)
+    sel_set = set(valid_selected)
+
     lines = [
         _format_job_context(pl_info.title, pl_url, icon="📑"),
-        f"🎯 Range: `{range_label}` · Page `{page + 1}/{total_pages}` (`{total}` videos)\n",
-        "🎞 **Tap a video below to check & choose quality:**",
+        f"🎯 Range: `{range_label}` · Page `{page + 1}/{total_pages}` (`{total}` videos) · Selected: `{sel_count}`",
     ]
+    if valid_selected:
+        ep_nums = [f"#{entries[i].index}" for i in valid_selected[:10]]
+        if sel_count > 10:
+            ep_nums.append(f"+{sel_count - 10} more")
+        lines.append(f"☑️ **Picked:** {', '.join(ep_nums)}")
+    lines.append("\n✅ **Tap videos to select (1 or more), then tap Done:**")
+
     rows: list[list[InlineKeyboardButton]] = []
     for abs_idx in range(start, end):
         entry = entries[abs_idx]
         list_title = _sanitize_md_text(entry.title, max_len=70)
-        lines.append(f"`{entry.index}.` {list_title}")
-        btn_title = list_title if len(list_title) <= 36 else list_title[:33].rstrip() + "..."
+        is_sel = abs_idx in sel_set
+        mark = "✅" if is_sel else "⬜"
+        lines.append(f"{mark} `{entry.index}.` {list_title}")
+        btn_title = list_title if len(list_title) <= 33 else list_title[:30].rstrip() + "..."
         rows.append([
             InlineKeyboardButton(
-                f"{entry.index}. {btn_title}",
+                f"{mark} {entry.index}. {btn_title}",
                 callback_data=f"plv|{pl_key}|{abs_idx}|{page}",
             )
         ])
@@ -614,11 +663,88 @@ def build_playlist_picker_view(
             nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"plm|pick|{pl_key}|{page + 1}"))
         rows.append(nav_row)
 
+    done_row: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(f"✅ Done ({sel_count} selected)", callback_data=f"plm|done|{pl_key}|{page}"),
+    ]
+    if sel_count > 0:
+        done_row.append(InlineKeyboardButton("🗑 Clear", callback_data=f"plm|clr|{pl_key}|{page}"))
+    rows.append(done_row)
+
     rows.append([
         InlineKeyboardButton("⬅️ Back", callback_data=f"plm|menu|{pl_key}"),
         InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss|{pl_key}"),
     ])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def build_selected_playlist_keyboard(
+    pl_key: str,
+    inspected_infos: list[VideoFormatsInfo],
+    selected_count: int,
+    back_callback: str,
+) -> InlineKeyboardMarkup:
+    """Build quality+format keyboard discovered across multiple selected playlist videos."""
+    by_pair: dict[tuple[int, str], list[int]] = {}
+    mp3_sizes: list[int] = []
+    for info in inspected_infos:
+        if info.mp3_bytes > 0:
+            mp3_sizes.append(info.mp3_bytes)
+        seen_for_video: set[tuple[int, str]] = set()
+        for opt in info.options:
+            key = (int(opt.resolution), opt.ext.lower())
+            if key in seen_for_video:
+                continue
+            seen_for_video.add(key)
+            if opt.estimated_bytes > 0:
+                by_pair.setdefault(key, []).append(opt.estimated_bytes)
+            else:
+                by_pair.setdefault(key, [])
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if by_pair:
+        resolutions = sorted({res for res, _ in by_pair}, reverse=True)
+        for res in resolutions:
+            row: list[InlineKeyboardButton] = []
+            for ext in ("mp4", "webm"):
+                if (res, ext) not in by_pair:
+                    continue
+                sizes = by_pair[(res, ext)]
+                size_note = ""
+                if sizes and inspected_infos:
+                    est_total = int(sum(sizes) / len(sizes) * selected_count)
+                    size_txt = format_short_size(est_total)
+                    if size_txt:
+                        size_note = f" · ~{size_txt}"
+                icon = "🎬" if ext == "mp4" else "🎞"
+                res_label = _human_res_label(res)
+                btn_text = f"{icon} {res_label} · {ext.upper()}{size_note}"
+                cb = f"pls|{pl_key}|{res}|{ext}"
+                if len(cb.encode("utf-8")) <= 64:
+                    row.append(InlineKeyboardButton(btn_text, callback_data=cb))
+            if row:
+                rows.append(row)
+        mp3_note = ""
+        if mp3_sizes:
+            mp3_est = format_short_size(int(sum(mp3_sizes) / len(mp3_sizes) * selected_count))
+            if mp3_est:
+                mp3_note = f" · ~{mp3_est}"
+        rows.append([InlineKeyboardButton(f"🎵 MP3 Audio{mp3_note}", callback_data=f"pls|{pl_key}|mp3|mp3")])
+    else:
+        current_row: list[InlineKeyboardButton] = []
+        for quality, mode, title in PLAYLIST_QUALITY_CHOICES:
+            btn_text = f"🎵 {title}" if mode == "mp3" else f"{'🎬' if mode == 'mp4' else '🎞'} {title} · {mode.upper()}"
+            current_row.append(InlineKeyboardButton(btn_text, callback_data=f"pls|{pl_key}|{quality}|{mode}"))
+            if len(current_row) == 2:
+                rows.append(current_row)
+                current_row = []
+        if current_row:
+            rows.append(current_row)
+
+    rows.append([
+        InlineKeyboardButton("⬅️ Back to Picker", callback_data=back_callback),
+        InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss|{pl_key}"),
+    ])
+    return InlineKeyboardMarkup(rows)
 
 
 def build_playlist_keyboard(pl_key: str, include_back: bool = True) -> InlineKeyboardMarkup:
@@ -730,12 +856,16 @@ async def _safe_send_message(
     chat_id: int,
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
+    parse_mode: Optional[enums.ParseMode] = None,
 ) -> Optional[Message]:
     """Send a Telegram status message, falling back to Bot API if MTProto peer cache is cold."""
     if client is not None and getattr(client, "is_connected", False):
+        kwargs: dict = {"disable_web_page_preview": True, "reply_markup": reply_markup}
+        if parse_mode is not None:
+            kwargs["parse_mode"] = parse_mode
         for _ in range(3):
             try:
-                return await client.send_message(chat_id, text, disable_web_page_preview=True, reply_markup=reply_markup)
+                return await client.send_message(chat_id, text, **kwargs)
             except FloodWait as fw:
                 await asyncio.sleep(int(getattr(fw, "value", 5)) + 1)
             except PeerIdInvalid:
@@ -750,6 +880,7 @@ async def _safe_send_message(
                 text=text,
                 disable_web_page_preview=True,
                 reply_markup=reply_markup,
+                parse_mode=parse_mode,
             )
             http_cli = _get_http_client()
             data = await bot_api_call(http_cli, BOT_TOKEN, "sendMessage", payload)
@@ -1773,24 +1904,81 @@ async def execute_playlist_download(
 async def _handle_start_cmd(cli: Optional[Client], message) -> None:
     if message.chat:
         _remember_alive_chat(message.chat.id)
-    cookie_state = get_cookie_source_label()
     await _safe_reply(
         message,
-        "👋 **YouTube Downloader Bot (yt-dlp)**\n\n"
-        "Send any YouTube video or playlist link and choose quality (**up to 4K/8K**), "
-        "format (**MP4 / WEBM / MP3**), or use quick commands.\n"
-        "⚡ **Unlimited queue**, **2 parallel downloads + 2 parallel uploads**, "
-        "**multi-line batches**, **playlist ranges** (`41-60`), instant **Cancel**, "
-        "and always **streamable MP4** with **Title + Quality + Size**.\n\n"
-        "**Quick commands:**\n"
-        "• `https://youtu.be/... -q 1080p`\n"
-        "• `https://youtu.be/... -q 480p webm` (or `-q 480w`)\n"
-        "• `https://youtu.be/... -q 1080p webm` (or `-q 1080w`)\n"
-        "• `https://youtube.com/playlist?list=... 41-60 -q 1080p webm`\n"
-        "• `/alive` — check if bot is awake & ready\n"
-        "• `/queue` — check active & queued tasks\n"
-        "• `/notify on` / `/notify off` — wake-up alive alerts\n"
-        f"🍪 Cookies: `{cookie_state}`",
+        "👋 <b>YouTube Downloader Bot</b>\n\n"
+        "Send any YouTube <b>video link</b>, <b>multi-line batch</b>, or <b>playlist URL</b> to download &amp; upload up to <b>8K/4K</b> streamable <b>MP4</b> or <b>MP3 Audio</b> (up to 2 GB).\n\n"
+        "• /help — Full usage guide &amp; all examples\n"
+        "• /info — Bot details, cookies, disk &amp; limits\n"
+        "• /queue — Live download &amp; upload queue stats\n"
+        "• /alive — Check if bot is awake &amp; ready\n"
+        "• /notify — Manage auto wake-up alerts (<code>on</code> / <code>off</code>)",
+        parse_mode=enums.ParseMode.HTML,
+    )
+
+
+async def _handle_help_cmd(cli: Optional[Client], message) -> None:
+    """Send the complete, clean usage guide covering all supported bot features and flags."""
+    if message.chat:
+        _remember_alive_chat(message.chat.id)
+    guide_html = (
+        "📖 <b>Complete Usage Guide</b>\n\n"
+        "<b>1️⃣ Single Video (Quality &amp; Format Picker)</b>\n"
+        "Just send any YouTube link (Video / Shorts / Live):\n"
+        "<pre>https://youtu.be/VIDEO_ID</pre>\n"
+        "Bot checks all available resolutions (<b>8K / 4K / 2K / 1080p / 720p / 480p / MP3</b>), formats (<b>MP4 / WEBM</b>), and sizes — tap any button to start.\n\n"
+        "<b>2️⃣ Quick Direct Download (No Menu)</b>\n"
+        "Append <code>-q</code> to skip quality buttons:\n"
+        "• <code>https://youtu.be/ID -q 1080p</code> (MP4)\n"
+        "• <code>https://youtu.be/ID -q 4k</code> / <code>-q 720p</code> / <code>-q 480p</code>\n"
+        "• <code>https://youtu.be/ID -q 1080p webm</code> (or <code>-q 1080w</code>)\n"
+        "• <code>https://youtu.be/ID -q 480p webm</code> (or <code>-q 480w</code>)\n"
+        "• <code>https://youtu.be/ID -q mp3</code> (192kbps Audio)\n\n"
+        "<b>3️⃣ Multi-Line Batch Downloads (Unlimited Queue)</b>\n"
+        "Paste multiple links in one message (or put one global <code>-q</code> on top):\n"
+        "<pre>-q 1080p webm\n"
+        "https://youtu.be/VIDEO_1\n"
+        "https://youtu.be/VIDEO_2\n"
+        "https://youtu.be/VIDEO_3</pre>\n\n"
+        "<b>4️⃣ Playlists &amp; Ranges</b>\n"
+        "Send any playlist link for 3 interactive choices:\n"
+        "• <b>All (One by One)</b> — pick quality once, downloads &amp; uploads sequentially (#1 → #2 → #3)\n"
+        "• <b>Individual (Pick &amp; Download)</b> — multi-select 1 or more videos (<code>⬜</code> → <code>✅</code>), tap <b>Done</b>, inspect qualities, then download 1-by-1\n"
+        "• <b>Full Episode List</b> — index-numbered clickable hyperlinks with full YouTube titles\n"
+        "• Range &amp; shortcuts:\n"
+        "  <code>https://youtube.com/playlist?list=ID 41-60</code>\n"
+        "  <code>https://youtube.com/playlist?list=ID from 41 to 60 -q 1080p webm</code>\n"
+        "  <code>https://youtube.com/playlist?list=ID -list</code>\n\n"
+        "<b>5️⃣ Controls &amp; Commands</b>\n"
+        "• Tap <code>❌ Cancel Video</code> or <code>🛑 Cancel Playlist</code> anytime to stop &amp; clean files\n"
+        "• /info — Cookies, storage, limits &amp; system info\n"
+        "• /queue (or /status) — Live active downloads &amp; uploads\n"
+        "• /alive (or /ping) — Check bot readiness\n"
+        "• /notify <code>on</code> | <code>off</code> — Toggle wake-up alive alerts"
+    )
+    await _safe_reply(message, guide_html, parse_mode=enums.ParseMode.HTML)
+
+
+async def _handle_info_cmd(cli: Optional[Client], message) -> None:
+    """Display bot configuration, cookie source, disk space, and pipeline limits."""
+    if message.chat:
+        _remember_alive_chat(message.chat.id)
+    active_dl = MAX_PARALLEL_DOWNLOADS - download_semaphore._value
+    active_ul = MAX_PARALLEL_UPLOADS - upload_semaphore._value
+    free_mb = shutil.disk_usage(WORK_ROOT).free // (1024 * 1024)
+    delivery_mode = "Auto-Wake Webhook + D1 Queue" if _is_webhook_mode() else "MTProto Direct Polling"
+    max_mb = MAX_TELEGRAM_UPLOAD_BYTES // (1024 * 1024)
+    await _safe_reply(
+        message,
+        "ℹ️ <b>Bot &amp; System Info</b>\n\n"
+        f"• <b>Cookie Source:</b> <code>{html.escape(get_cookie_source_label())}</code>\n"
+        f"• <b>Delivery Mode:</b> <code>{html.escape(delivery_mode)}</code>\n"
+        f"• <b>Pipeline Capacity:</b> <code>{MAX_PARALLEL_DOWNLOADS}</code> downloads + <code>{MAX_PARALLEL_UPLOADS}</code> uploads (Unlimited Queue)\n"
+        f"• <b>Currently Active:</b> <code>{active_dl}</code> downloading · <code>{active_ul}</code> uploading · <code>{len(ACTIVE_JOBS)}</code> jobs\n"
+        f"• <b>Max Telegram Upload:</b> <code>{max_mb} MB</code> (Streamable MP4 / MP3 with Thumbnail)\n"
+        f"• <b>Disk Free:</b> <code>{free_mb:,} MB</code> (<code>{html.escape(WORK_ROOT)}</code>)\n\n"
+        "Need commands &amp; examples? Send /help",
+        parse_mode=enums.ParseMode.HTML,
     )
 
 
@@ -1894,6 +2082,129 @@ async def _inspect_and_present_video(
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+async def _send_playlist_full_list(
+    client: Optional[Client],
+    chat_id: int,
+    pl_info: PlaylistInfo,
+    range_str: Optional[str],
+    pl_url: str,
+) -> int:
+    """Send the complete playlist index + full YouTube title as clickable hyperlinks (chunked safely for Telegram)."""
+    entries = pl_info.entries
+    if not entries:
+        return 0
+
+    max_links = 40
+    max_chars = 3200
+    range_label = range_str or f"1-{len(entries)}"
+    pl_link = f'<a href="{html.escape(pl_url, quote=True)}">{html.escape(pl_info.title)}</a>'
+
+    chunks: list[list[str]] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+    for entry in entries:
+        line = f'{entry.index}. <a href="{html.escape(entry.url, quote=True)}">{html.escape(entry.title)}</a>'
+        if cur_lines and (len(cur_lines) >= max_links or cur_len + len(line) + 1 > max_chars):
+            chunks.append(cur_lines)
+            cur_lines = []
+            cur_len = 0
+        cur_lines.append(line)
+        cur_len += len(line) + 1
+    if cur_lines:
+        chunks.append(cur_lines)
+
+    total_parts = len(chunks)
+    for part_idx, body_lines in enumerate(chunks, start=1):
+        if part_idx == 1:
+            part_tag = f" (Part 1/{total_parts})" if total_parts > 1 else ""
+            header = (
+                f"📋 <b>Full Episode List{part_tag}</b>\n"
+                f"📑 {pl_link}\n"
+                f"🎯 <b>Range:</b> <code>{html.escape(range_label)}</code> · <b>Total:</b> <code>{len(entries)}</code> videos\n\n"
+            )
+        else:
+            header = f"📋 <b>Full Episode List (Part {part_idx}/{total_parts})</b>\n\n"
+        await _safe_send_message(
+            client,
+            chat_id,
+            header + "\n".join(body_lines),
+            parse_mode=enums.ParseMode.HTML,
+        )
+        if part_idx < total_parts:
+            await asyncio.sleep(0.08)
+    return total_parts
+
+
+async def _inspect_selected_playlist_videos(
+    pl_key: str,
+    selected_entries: list[PlaylistEntry],
+    status_msg: Optional[Message],
+    job: JobControl,
+    back_callback: str,
+) -> None:
+    """Inspect real qualities across sampled selected playlist entries and show the shared picker."""
+    sample = selected_entries[:3]
+    work_dirs: list[str] = []
+
+    async def _inspect_one(entry: PlaylistEntry) -> Optional[VideoFormatsInfo]:
+        wdir = _make_work_dir("yt_sel")
+        work_dirs.append(wdir)
+        try:
+            return await asyncio.to_thread(inspect_video_formats, entry.url, wdir, job.cancel_thread)
+        except JobCancelledError:
+            raise
+        except Exception:
+            return None
+
+    try:
+        results = await asyncio.gather(*(_inspect_one(e) for e in sample), return_exceptions=True)
+        for r in results:
+            if isinstance(r, JobCancelledError):
+                raise r
+        if job.is_cancelled():
+            await _safe_edit(status_msg, _format_cancel_notice("🛑 **Cancelled**"), retry_on_flood=True)
+            return
+
+        inspected_infos = [r for r in results if isinstance(r, VideoFormatsInfo)]
+        keyboard = build_selected_playlist_keyboard(
+            pl_key,
+            inspected_infos,
+            selected_count=len(selected_entries),
+            back_callback=back_callback,
+        )
+        picked_preview = ", ".join(f"`#{e.index}`" for e in selected_entries[:12])
+        if len(selected_entries) > 12:
+            picked_preview += f" (+{len(selected_entries) - 12} more)"
+        sess = PENDING_PLAYLISTS.get(pl_key)
+        pl_ctx = _format_job_context(sess.pl_info.title, sess.pl_url, icon="📑") if sess else "📑 **Selected Videos**"
+        await _safe_edit(
+            status_msg,
+            f"{pl_ctx}\n"
+            f"✅ Selected: `{len(selected_entries)}` videos ({picked_preview})\n"
+            "📋 Mode: `One by One` (sequential download & upload)\n\n"
+            "Choose quality & format for your selected videos:",
+            reply_markup=keyboard,
+            retry_on_flood=True,
+        )
+    except JobCancelledError:
+        await _safe_edit(status_msg, _format_cancel_notice("🛑 **Cancelled**"), retry_on_flood=True)
+    except Exception as exc:
+        if job.is_cancelled():
+            await _safe_edit(status_msg, _format_cancel_notice("🛑 **Cancelled**"), retry_on_flood=True)
+            return
+        err = str(exc)[:700]
+        await _safe_edit(
+            status_msg,
+            f"❌ **Failed to check qualities for selected videos:**\n`{err}`",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Picker", callback_data=back_callback)]]),
+            retry_on_flood=True,
+        )
+    finally:
+        job.cleanup()
+        for wd in work_dirs:
+            shutil.rmtree(wd, ignore_errors=True)
+
+
 async def _handle_video_message(cli: Optional[Client], message) -> None:
     if message.chat:
         _remember_alive_chat(message.chat.id)
@@ -1980,7 +2291,13 @@ async def _handle_video_message(cli: Optional[Client], message) -> None:
             pl_key = uuid.uuid4().hex[:8]
             if len(PENDING_PLAYLISTS) >= 500:
                 PENDING_PLAYLISTS.pop(next(iter(PENDING_PLAYLISTS)))
-            PENDING_PLAYLISTS[pl_key] = (pl_info, item.range_str, item.url)
+            PENDING_PLAYLISTS[pl_key] = PendingPlaylistSession(
+                pl_info=pl_info,
+                range_str=item.range_str,
+                pl_url=item.url,
+            )
+            if item.list_only:
+                await _send_playlist_full_list(cli, message.chat.id, pl_info, item.range_str, item.url)
             await _safe_edit(
                 status_msg,
                 build_playlist_mode_text(pl_info, item.range_str, item.url),
@@ -2077,11 +2394,10 @@ async def _handle_dismiss_menu(cli: Optional[Client], callback_query) -> None:
         if first_line.startswith("🎬 "):
             title = first_line[2:].strip()
     elif kind and kind != "v":
-        saved = PENDING_PLAYLISTS.pop(kind, None)
-        if saved:
-            pl_info, _, pl_url = saved
-            title = pl_info.title
-            url = pl_url
+        sess = PENDING_PLAYLISTS.pop(kind, None)
+        if sess:
+            title = sess.pl_info.title
+            url = sess.pl_url
     await callback_query.answer("Cancelled.")
     await _safe_edit(
         callback_query.message,
@@ -2092,19 +2408,19 @@ async def _handle_dismiss_menu(cli: Optional[Client], callback_query) -> None:
 
 
 async def _handle_playlist_mode_action(cli: Optional[Client], callback_query) -> None:
-    """Handle playlist 2-option menu: All One-by-One vs paginated Pick Single Video."""
+    """Handle playlist mode menu: All One-by-One, multi-select Individual picker, and Full Episode List."""
     parts = (callback_query.data or "").split("|", 3)
     action = parts[1] if len(parts) > 1 else ""
     if action == "noop":
         await callback_query.answer()
         return
     pl_key = parts[2] if len(parts) > 2 else ""
-    saved = PENDING_PLAYLISTS.get(pl_key)
-    if not saved:
+    sess = PENDING_PLAYLISTS.get(pl_key)
+    if not sess:
         await callback_query.answer("Playlist session expired. Please resend the link.", show_alert=True)
         return
 
-    pl_info, range_str, pl_url = saved
+    pl_info, range_str, pl_url = sess.pl_info, sess.range_str, sess.pl_url
     if action == "menu":
         await callback_query.answer()
         await _safe_edit(
@@ -2117,27 +2433,93 @@ async def _handle_playlist_mode_action(cli: Optional[Client], callback_query) ->
 
     if action == "all":
         range_label = range_str or f"1-{len(pl_info.entries)}"
-        await callback_query.answer("Choose quality for sequential download...")
+        await callback_query.answer("Choose quality for All (One by One)...")
         await _safe_edit(
             callback_query.message,
             f"{_format_job_context(pl_info.title, pl_url, icon='📑')}\n"
             f"🎯 Range: `{range_label}` · Total: `{len(pl_info.entries)}` videos\n"
-            "📋 Mode: `One by One` (sequential download & upload)\n\n"
-            "Choose quality & format for all selected videos:",
+            "📋 Mode: `All (One by One)`\n\n"
+            "Choose quality & format for all videos:",
             reply_markup=build_playlist_keyboard(pl_key, include_back=True),
             retry_on_flood=True,
         )
         return
 
+    if action == "list":
+        await callback_query.answer("Sending full hyperlinked episode list...")
+        _spawn_task(_send_playlist_full_list(cli, callback_query.message.chat.id, pl_info, range_str, pl_url))
+        return
+
+    if action == "clr":
+        page = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
+        sess.selected_indices.clear()
+        await callback_query.answer("Cleared selections.")
+        text, kb = build_playlist_picker_view(
+            pl_key, pl_info, range_str, pl_url, page=page, selected_indices=sess.selected_indices
+        )
+        await _safe_edit(callback_query.message, text, reply_markup=kb, retry_on_flood=True)
+        return
+
     if action == "pick":
         page = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
         await callback_query.answer()
-        text, kb = build_playlist_picker_view(pl_key, pl_info, range_str, pl_url, page=page)
+        text, kb = build_playlist_picker_view(
+            pl_key, pl_info, range_str, pl_url, page=page, selected_indices=sess.selected_indices
+        )
         await _safe_edit(callback_query.message, text, reply_markup=kb, retry_on_flood=True)
+        return
+
+    if action == "done":
+        page = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
+        selected = sorted(i for i in sess.selected_indices if 0 <= i < len(pl_info.entries))
+        if not selected:
+            await callback_query.answer("Tap at least 1 video to select first.", show_alert=True)
+            return
+
+        if len(selected) == 1:
+            entry = pl_info.entries[selected[0]]
+            job = JobControl.create(target_url=entry.url, target_title=entry.title)
+            await callback_query.answer("Checking available qualities...")
+            await _safe_edit(
+                callback_query.message,
+                f"🔍 **Checking all available qualities & formats...**\n"
+                f"{_format_job_context(entry.title, entry.url, icon='🎬')}",
+                reply_markup=_build_cancel_markup(job),
+                retry_on_flood=True,
+            )
+            _spawn_task(
+                _inspect_and_present_video(
+                    entry.url,
+                    callback_query.message,
+                    job,
+                    back_callback=f"plm|pick|{pl_key}|{page}",
+                )
+            )
+            return
+
+        picked_entries = [pl_info.entries[i] for i in selected]
+        job = JobControl.create(target_url=pl_url, target_title=pl_info.title)
+        await callback_query.answer(f"Checking qualities for {len(picked_entries)} videos...")
+        await _safe_edit(
+            callback_query.message,
+            f"🔍 **Checking available qualities for `{len(picked_entries)}` selected videos...**\n"
+            f"{_format_job_context(pl_info.title, pl_url, icon='📑')}",
+            reply_markup=_build_cancel_markup(job),
+            retry_on_flood=True,
+        )
+        _spawn_task(
+            _inspect_selected_playlist_videos(
+                pl_key,
+                picked_entries,
+                callback_query.message,
+                job,
+                back_callback=f"plm|pick|{pl_key}|{page}",
+            )
+        )
 
 
 async def _handle_playlist_video_pick(cli: Optional[Client], callback_query) -> None:
-    """Inspect formats/qualities when the user picks one video from a playlist."""
+    """Toggle selection of a video in the Individual multi-select playlist picker."""
     parts = (callback_query.data or "").split("|", 3)
     if len(parts) < 3 or not parts[2].isdigit():
         await callback_query.answer("Invalid video selection.", show_alert=True)
@@ -2146,32 +2528,74 @@ async def _handle_playlist_video_pick(cli: Optional[Client], callback_query) -> 
     pl_key = parts[1]
     abs_idx = int(parts[2])
     page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-    saved = PENDING_PLAYLISTS.get(pl_key)
-    if not saved:
+    sess = PENDING_PLAYLISTS.get(pl_key)
+    if not sess:
         await callback_query.answer("Playlist session expired. Please resend the link.", show_alert=True)
         return
 
-    pl_info, _, _ = saved
-    if not (0 <= abs_idx < len(pl_info.entries)):
+    if not (0 <= abs_idx < len(sess.pl_info.entries)):
         await callback_query.answer("Video index out of range.", show_alert=True)
         return
 
-    entry = pl_info.entries[abs_idx]
-    job = JobControl.create(target_url=entry.url, target_title=entry.title)
-    await callback_query.answer("Checking available qualities...")
-    await _safe_edit(
-        callback_query.message,
-        f"🔍 **Checking all available qualities & formats...**\n"
-        f"{_format_job_context(entry.title, entry.url, icon='🎬')}",
-        reply_markup=_build_cancel_markup(job),
-        retry_on_flood=True,
+    ep_num = sess.pl_info.entries[abs_idx].index
+    if abs_idx in sess.selected_indices:
+        sess.selected_indices.remove(abs_idx)
+        await callback_query.answer(f"Removed #{ep_num} ({len(sess.selected_indices)} selected)")
+    else:
+        sess.selected_indices.add(abs_idx)
+        await callback_query.answer(f"Added #{ep_num} ({len(sess.selected_indices)} selected)")
+
+    text, kb = build_playlist_picker_view(
+        pl_key, sess.pl_info, sess.range_str, sess.pl_url, page=page, selected_indices=sess.selected_indices
     )
+    await _safe_edit(callback_query.message, text, reply_markup=kb, retry_on_flood=True)
+
+
+async def _handle_playlist_selected_quality(cli: Optional[Client], callback_query) -> None:
+    """Start one-by-one download/upload for all individually selected playlist videos."""
+    parts = (callback_query.data or "").split("|", 3)
+    if len(parts) != 4:
+        await callback_query.answer("Invalid selection.", show_alert=True)
+        return
+
+    _, pl_key, quality, mode = parts
+    sess = PENDING_PLAYLISTS.pop(pl_key, None)
+    if not sess:
+        await callback_query.answer("Playlist session expired. Please resend the link.", show_alert=True)
+        return
+
+    selected = sorted(i for i in sess.selected_indices if 0 <= i < len(sess.pl_info.entries))
+    if not selected:
+        await callback_query.answer("No videos selected. Please pick videos again.", show_alert=True)
+        return
+
+    picked_entries = [sess.pl_info.entries[i] for i in selected]
+    subset_info = PlaylistInfo(
+        playlist_id=sess.pl_info.playlist_id,
+        title=sess.pl_info.title,
+        entries=picked_entries,
+    )
+    if len(picked_entries) <= 6:
+        custom_range = ", ".join(f"#{e.index}" for e in picked_entries)
+    else:
+        custom_range = f"{len(picked_entries)} selected (#{picked_entries[0].index}..#{picked_entries[-1].index})"
+    res_name = _human_res_label(int(quality)) if str(quality).isdigit() else "MP3 Audio"
+    label = "MP3 Audio" if mode == "mp3" else f"{res_name} {'WEBM' if mode == 'webm' else 'MP4'}"
+    pl_job = JobControl.create(target_url=sess.pl_url, target_title=sess.pl_info.title)
+    await callback_query.answer(f"Starting {len(picked_entries)} videos ({label})...")
     _spawn_task(
-        _inspect_and_present_video(
-            entry.url,
+        execute_playlist_download(
+            cli,
+            callback_query.message.chat.id,
+            subset_info,
+            custom_range,
             callback_query.message,
-            job,
-            back_callback=f"plm|pick|{pl_key}|{page}",
+            quality=quality,
+            mode=mode,
+            label=label,
+            pl_job=pl_job,
+            playlist_url=sess.pl_url,
+            sequential=True,
         )
     )
 
@@ -2183,16 +2607,16 @@ async def _handle_playlist_quality_selected(cli: Optional[Client], callback_quer
         return
 
     _, pl_key, quality, mode = parts
-    saved = PENDING_PLAYLISTS.pop(pl_key, None)
-    if not saved:
+    sess = PENDING_PLAYLISTS.pop(pl_key, None)
+    if not sess:
         await callback_query.answer("Playlist session expired. Please resend the link.", show_alert=True)
         return
 
-    pl_info, range_str, pl_url = saved
+    pl_info, range_str, pl_url = sess.pl_info, sess.range_str, sess.pl_url
     res_name = _human_res_label(int(quality)) if str(quality).isdigit() else "MP3 Audio"
     label = "MP3 Audio" if mode == "mp3" else f"{res_name} {'WEBM' if mode == 'webm' else 'MP4'}"
     pl_job = JobControl.create(target_url=pl_url, target_title=pl_info.title)
-    await callback_query.answer(f"Starting one-by-one ({label})...")
+    await callback_query.answer(f"Starting All one-by-one ({label})...")
     _spawn_task(
         execute_playlist_download(
             cli,
@@ -2269,6 +2693,12 @@ async def _dispatch_message(cli: Optional[Client], message) -> None:
         if cmd == "start":
             await _handle_start_cmd(cli, message)
             return
+        if cmd == "help":
+            await _handle_help_cmd(cli, message)
+            return
+        if cmd == "info":
+            await _handle_info_cmd(cli, message)
+            return
         if cmd in ("alive", "ping"):
             await _handle_alive_cmd(cli, message)
             return
@@ -2296,6 +2726,8 @@ async def _dispatch_callback(cli: Optional[Client], callback_query) -> None:
         await _handle_playlist_mode_action(cli, callback_query)
     elif data.startswith("plv|"):
         await _handle_playlist_video_pick(cli, callback_query)
+    elif data.startswith("pls|"):
+        await _handle_playlist_selected_quality(cli, callback_query)
     elif data.startswith("pl|"):
         await _handle_playlist_quality_selected(cli, callback_query)
     elif data.startswith("dl|"):
@@ -2353,6 +2785,14 @@ def _create_bot_client(session_string: Optional[str] = None) -> Client:
     async def start_cmd(cli: Client, message: Message) -> None:
         await _handle_start_cmd(cli, message)
 
+    @client.on_message(filters.command("help"))
+    async def help_cmd(cli: Client, message: Message) -> None:
+        await _handle_help_cmd(cli, message)
+
+    @client.on_message(filters.command("info"))
+    async def info_cmd(cli: Client, message: Message) -> None:
+        await _handle_info_cmd(cli, message)
+
     @client.on_message(filters.command(["alive", "ping"]))
     async def alive_cmd(cli: Client, message: Message) -> None:
         await _handle_alive_cmd(cli, message)
@@ -2385,6 +2825,10 @@ def _create_bot_client(session_string: Optional[str] = None) -> Client:
     async def on_playlist_video_pick(cli: Client, callback_query: CallbackQuery) -> None:
         await _handle_playlist_video_pick(cli, callback_query)
 
+    @client.on_callback_query(filters.regex(r"^pls\|"))
+    async def on_playlist_selected_quality(cli: Client, callback_query: CallbackQuery) -> None:
+        await _handle_playlist_selected_quality(cli, callback_query)
+
     @client.on_callback_query(filters.regex(r"^pl\|"))
     async def on_playlist_quality_selected(cli: Client, callback_query: CallbackQuery) -> None:
         await _handle_playlist_quality_selected(cli, callback_query)
@@ -2394,6 +2838,22 @@ def _create_bot_client(session_string: Optional[str] = None) -> Client:
         await _handle_quality_selected(cli, callback_query)
 
     return client
+
+
+async def _sync_bot_commands() -> None:
+    """Register clean Telegram slash commands for autocomplete menus."""
+    if not BOT_TOKEN:
+        return
+    commands = [
+        {"command": "start", "description": "Welcome & quick overview"},
+        {"command": "help", "description": "Complete usage guide & examples"},
+        {"command": "info", "description": "Bot info, cookies, disk & limits"},
+        {"command": "queue", "description": "Live download/upload pipeline status"},
+        {"command": "alive", "description": "Check if bot is awake & ready"},
+        {"command": "notify", "description": "Toggle wake-up alive alerts (on/off)"},
+    ]
+    with contextlib.suppress(Exception):
+        await bot_api_call(_get_http_client(), BOT_TOKEN, "setMyCommands", {"commands": commands})
 
 
 async def _start_bot_with_retry() -> None:
@@ -2427,6 +2887,7 @@ async def _start_bot_with_retry() -> None:
                     f"Telegram bot started successfully! "
                     f"(webhook={webhook_mode}, cookies={get_cookie_source_label()})"
                 )
+                await _sync_bot_commands()
                 if webhook_mode:
                     if not saved_session_str:
                         await _sync_worker_session(bot, force=True)

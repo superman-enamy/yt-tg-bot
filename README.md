@@ -22,6 +22,14 @@ FastAPI + Pyrogram Telegram bot powered by `yt-dlp[default]`, `ffmpeg`, and `den
 
 ## How to Use in Telegram
 
+**Commands:**
+- `/start` — Welcome message and quick command shortcuts
+- `/help` — Full usage guide covering all flags (`-q`, batches, playlist All/Individual/Full List, ranges, cancel)
+- `/info` — Bot & system info (cookie source, delivery mode, parallel capacity, disk free, upload limit)
+- `/queue` (or `/status`) — Live active downloads, uploads, and disk slot counts
+- `/alive` (or `/ping`) — Check if bot is awake & ready
+- `/notify on` / `/notify off` — Manage automatic wake-up alerts
+
 ### 1. Single Video (Interactive Buttons)
 Send any YouTube link (standard, Shorts, Live, or `youtu.be`):
 ```text
@@ -80,14 +88,16 @@ https://www.youtube.com/playlist?list=PLAYLIST_ID -r 41-60 -q 720p
 https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID 41 to 60 -q 1080w
 ```
 
-**Without `-q` (interactive playlist menu — 2 modes):**
+**Without `-q` (interactive playlist menu — All / Individual / Full Episode List):**
 ```text
 https://www.youtube.com/playlist?list=PLAYLIST_ID
 https://www.youtube.com/playlist?list=PLAYLIST_ID 41-60
+https://www.youtube.com/playlist?list=PLAYLIST_ID -list
 ```
 Bot extracts items and lets you choose between:
-1. **📥 Download All (One by One):** Pick quality (`4K`, `2K`, `1080p`, `720p`, `480p`, `MP3`) and download/upload all selected videos strictly in order one at a time.
-2. **🎞 Pick Single Video:** Browse paginated playlist entries (`8 per page`), tap any single video, inspect all real available qualities/formats/sizes for that video, and download/upload just that video (with an easy `⬅️ Back to Playlist` button).
+1. **📥 All (One by One):** Pick quality (`4K`, `2K`, `1080p`, `720p`, `480p`, `MP3`) and download/upload all selected videos strictly in order one at a time.
+2. **✅ Individual (Pick & Download):** Browse paginated playlist entries (`8 per page`), tap to multi-select **1 or multiple videos** (`⬜` -> `✅` across pages), then tap **`✅ Done`** to check available qualities/formats and start downloading/uploading your selection one by one.
+3. **📋 Full Episode List (Titles + Links):** Sends the complete index-numbered list (`1.`, `2.`, ...) with **full YouTube video titles hyperlinked** to each video's URL (chunked safely for long playlists) so you can quickly spot new episodes (also via `-list`).
 
 ---
 
