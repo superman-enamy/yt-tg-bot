@@ -80,11 +80,14 @@ https://www.youtube.com/playlist?list=PLAYLIST_ID -r 41-60 -q 720p
 https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID 41 to 60 -q 1080w
 ```
 
-**Without `-q` (interactive playlist menu):**
+**Without `-q` (interactive playlist menu — 2 modes):**
 ```text
+https://www.youtube.com/playlist?list=PLAYLIST_ID
 https://www.youtube.com/playlist?list=PLAYLIST_ID 41-60
 ```
-Bot extracts items `41–60` and lets you tap a single button (`4K`, `2K`, `1080p`, `720p`, `480p`, `MP3`) to download and upload that entire range in parallel.
+Bot extracts items and lets you choose between:
+1. **📥 Download All (One by One):** Pick quality (`4K`, `2K`, `1080p`, `720p`, `480p`, `MP3`) and download/upload all selected videos strictly in order one at a time.
+2. **🎞 Pick Single Video:** Browse paginated playlist entries (`8 per page`), tap any single video, inspect all real available qualities/formats/sizes for that video, and download/upload just that video (with an easy `⬅️ Back to Playlist` button).
 
 ---
 

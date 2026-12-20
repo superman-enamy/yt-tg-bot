@@ -191,10 +191,15 @@ class JobControl:
         ACTIVE_JOBS.pop(self.job_id, None)
 
 
+def _sanitize_md_text(text: str, max_len: int = 160) -> str:
+    """Clean control whitespace and Markdown-breaking characters from a video/playlist title."""
+    cleaned = re.sub(r"[\r\n\t]+", " ", text or "").strip()[:max_len]
+    return cleaned.replace("[", "(").replace("]", ")").replace("`", "'").replace("*", "").replace("_", " ")
+
+
 def _format_job_context(title: str = "", url: str = "", icon: str = "🎬") -> str:
     """Format title + source link on one compact line by hyperlinking the title."""
-    clean_title = re.sub(r"[\r\n\t]+", " ", title or "").strip()[:160]
-    safe_label = clean_title.replace("[", "(").replace("]", ")").replace("`", "'")
+    safe_label = _sanitize_md_text(title, max_len=160)
     clean_url = (url or "").strip().replace(")", "%29")
     if safe_label and clean_url:
         return f"{icon} [{safe_label}]({clean_url})"
@@ -496,7 +501,13 @@ def format_duration(seconds: int) -> str:
     return f"{mins}:{secs:02d}"
 
 
-def build_dynamic_keyboard(info: VideoFormatsInfo) -> InlineKeyboardMarkup:
+PLAYLIST_PICK_PAGE_SIZE = 8
+
+
+def build_dynamic_keyboard(
+    info: VideoFormatsInfo,
+    back_callback: Optional[str] = None,
+) -> InlineKeyboardMarkup:
     """Build inline buttons grouped by resolution with format (MP4/WEBM) and size."""
     rows: list[list[InlineKeyboardButton]] = []
     by_res: dict[int, list] = {}
@@ -532,13 +543,86 @@ def build_dynamic_keyboard(info: VideoFormatsInfo) -> InlineKeyboardMarkup:
     mp3_size = format_short_size(info.mp3_bytes)
     mp3_label = "🎵 MP3 Audio" + (f" · ~{mp3_size}" if mp3_size else "")
     rows.append([InlineKeyboardButton(mp3_label, callback_data=f"dl|{info.video_id}|best|mp3")])
-    rows.append([InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss|v|{info.video_id}")])
+    bottom_row: list[InlineKeyboardButton] = []
+    if back_callback:
+        bottom_row.append(InlineKeyboardButton("⬅️ Back to Playlist", callback_data=back_callback))
+    bottom_row.append(InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss|v|{info.video_id}"))
+    rows.append(bottom_row)
 
     return InlineKeyboardMarkup(rows)
 
 
-def build_playlist_keyboard(pl_key: str) -> InlineKeyboardMarkup:
-    """Build inline quality/format picker buttons for a playlist batch."""
+def build_playlist_mode_keyboard(pl_key: str) -> InlineKeyboardMarkup:
+    """Build top-level 2-option playlist action menu (All One-by-One vs Pick Single Video)."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📥 Download All (One by One)", callback_data=f"plm|all|{pl_key}")],
+        [InlineKeyboardButton("🎞 Pick Single Video", callback_data=f"plm|pick|{pl_key}|0")],
+        [InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss|{pl_key}")],
+    ])
+
+
+def build_playlist_mode_text(pl_info: PlaylistInfo, range_str: Optional[str], pl_url: str) -> str:
+    """Render header and 2-option prompt when a playlist URL is inspected."""
+    range_label = range_str or f"1-{len(pl_info.entries)}"
+    return (
+        f"{_format_job_context(pl_info.title, pl_url, icon='📑')}\n"
+        f"🎯 Range: `{range_label}` · Found `{len(pl_info.entries)}` videos\n\n"
+        "Choose how you want to download this playlist:"
+    )
+
+
+def build_playlist_picker_view(
+    pl_key: str,
+    pl_info: PlaylistInfo,
+    range_str: Optional[str],
+    pl_url: str,
+    page: int = 0,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Render a paginated list + clickable buttons to pick one video from a playlist."""
+    entries = pl_info.entries
+    total = len(entries)
+    total_pages = max(1, (total + PLAYLIST_PICK_PAGE_SIZE - 1) // PLAYLIST_PICK_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * PLAYLIST_PICK_PAGE_SIZE
+    end = min(total, start + PLAYLIST_PICK_PAGE_SIZE)
+    range_label = range_str or f"1-{total}"
+
+    lines = [
+        _format_job_context(pl_info.title, pl_url, icon="📑"),
+        f"🎯 Range: `{range_label}` · Page `{page + 1}/{total_pages}` (`{total}` videos)\n",
+        "🎞 **Tap a video below to check & choose quality:**",
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    for abs_idx in range(start, end):
+        entry = entries[abs_idx]
+        list_title = _sanitize_md_text(entry.title, max_len=70)
+        lines.append(f"`{entry.index}.` {list_title}")
+        btn_title = list_title if len(list_title) <= 36 else list_title[:33].rstrip() + "..."
+        rows.append([
+            InlineKeyboardButton(
+                f"{entry.index}. {btn_title}",
+                callback_data=f"plv|{pl_key}|{abs_idx}|{page}",
+            )
+        ])
+
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"plm|pick|{pl_key}|{page - 1}"))
+        nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="plm|noop"))
+        if page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"plm|pick|{pl_key}|{page + 1}"))
+        rows.append(nav_row)
+
+    rows.append([
+        InlineKeyboardButton("⬅️ Back", callback_data=f"plm|menu|{pl_key}"),
+        InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss|{pl_key}"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def build_playlist_keyboard(pl_key: str, include_back: bool = True) -> InlineKeyboardMarkup:
+    """Build inline quality/format picker buttons for downloading all selected playlist videos."""
     rows: list[list[InlineKeyboardButton]] = []
     current_row: list[InlineKeyboardButton] = []
     for quality, mode, title in PLAYLIST_QUALITY_CHOICES:
@@ -554,7 +638,11 @@ def build_playlist_keyboard(pl_key: str) -> InlineKeyboardMarkup:
             current_row = []
     if current_row:
         rows.append(current_row)
-    rows.append([InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss|{pl_key}")])
+    footer_row: list[InlineKeyboardButton] = []
+    if include_back:
+        footer_row.append(InlineKeyboardButton("⬅️ Back", callback_data=f"plm|menu|{pl_key}"))
+    footer_row.append(InlineKeyboardButton("❌ Cancel", callback_data=f"dismiss|{pl_key}"))
+    rows.append(footer_row)
     return InlineKeyboardMarkup(rows)
 
 
@@ -1583,8 +1671,9 @@ async def execute_playlist_download(
     label: str,
     pl_job: Optional[JobControl] = None,
     playlist_url: str = "",
+    sequential: bool = True,
 ) -> None:
-    """Download and upload all entries in a playlist/range concurrently via the 2+2 pipeline."""
+    """Download and upload all entries in a playlist/range (sequentially one-by-one or parallel)."""
     effective_url = playlist_url or (canonical_playlist_url(playlist_info.playlist_id) if playlist_info.playlist_id else "")
     if pl_job is None:
         pl_job = JobControl.create(target_url=effective_url, target_title=playlist_info.title)
@@ -1596,14 +1685,15 @@ async def execute_playlist_download(
 
     entries = playlist_info.entries
     range_label = range_str or f"1-{len(entries)}"
+    mode_tag = "One by One" if sequential else "Parallel"
     pl_cancel_markup = _build_playlist_cancel_markup(pl_job)
 
     pl_header = _format_job_context(playlist_info.title, effective_url, icon="📑")
     await _safe_edit(
         summary_msg,
         f"{pl_header}\n"
-        f"🎯 Range: `{range_label}` · Total: `{len(entries)}` videos · `{label}`\n"
-        "⚡ Starting parallel download & upload pipeline...",
+        f"🎯 Range: `{range_label}` · Total: `{len(entries)}` videos · `{label}` · `{mode_tag}`\n"
+        + ("⏳ Starting one-by-one download & upload..." if sequential else "⚡ Starting parallel download & upload pipeline..."),
         reply_markup=pl_cancel_markup,
     )
 
@@ -1625,7 +1715,24 @@ async def execute_playlist_download(
                 job=item_job,
             )
 
-        results = await asyncio.gather(*(_run_entry(entry) for entry in entries))
+        if sequential:
+            results: list[str] = []
+            for pos, entry in enumerate(entries, start=1):
+                if pl_job.is_cancelled():
+                    results.extend(["cancelled"] * (len(entries) - pos + 1))
+                    break
+                short_title = _sanitize_md_text(entry.title, max_len=48)
+                await _safe_edit(
+                    summary_msg,
+                    f"{pl_header}\n"
+                    f"🎯 Range: `{range_label}` · `{label}` · `{mode_tag}`\n"
+                    f"▶️ Uploading `{pos}/{len(entries)}` (`#{entry.index}`): `{short_title}`",
+                    reply_markup=pl_cancel_markup,
+                )
+                results.append(await _run_entry(entry))
+        else:
+            results = await asyncio.gather(*(_run_entry(entry) for entry in entries))
+
         ok_count = sum(1 for r in results if r == "ok")
         cancel_count = sum(1 for r in results if r == "cancelled")
         fail_count = len(results) - ok_count - cancel_count
@@ -1727,6 +1834,66 @@ async def _handle_queue_cmd(cli: Optional[Client], message) -> None:
     )
 
 
+async def _inspect_and_present_video(
+    url: str,
+    status_msg: Optional[Message],
+    job: JobControl,
+    back_callback: Optional[str] = None,
+) -> None:
+    """Inspect all available qualities/formats for a video and edit status_msg with the picker."""
+    work_dir = _make_work_dir("yt_info")
+    try:
+        formats_info = await asyncio.to_thread(
+            inspect_video_formats,
+            url,
+            work_dir,
+            job.cancel_thread,
+        )
+        if job.is_cancelled():
+            await _safe_edit(
+                status_msg,
+                _format_cancel_notice("🛑 **Cancelled**", url=url),
+                retry_on_flood=True,
+            )
+            return
+        keyboard = build_dynamic_keyboard(formats_info, back_callback=back_callback)
+        dur_str = format_duration(formats_info.duration)
+        await _safe_edit(
+            status_msg,
+            f"{_format_job_context(formats_info.title, url, icon='🎬')}\n"
+            f"⏱ Duration: `{dur_str}`\n\n"
+            "Choose quality & format:",
+            reply_markup=keyboard,
+            retry_on_flood=True,
+        )
+    except JobCancelledError:
+        await _safe_edit(
+            status_msg,
+            _format_cancel_notice("🛑 **Cancelled**", url=url),
+            retry_on_flood=True,
+        )
+    except Exception as exc:
+        if job.is_cancelled():
+            await _safe_edit(
+                status_msg,
+                _format_cancel_notice("🛑 **Cancelled**", url=url),
+                retry_on_flood=True,
+            )
+            return
+        err = str(exc)
+        if len(err) > 700:
+            err = err[:700] + "..."
+        await _safe_edit(
+            status_msg,
+            f"❌ **Failed to fetch video formats:**\n`{err}`",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Playlist", callback_data=back_callback)]]) if back_callback else None,
+            retry_on_flood=True,
+        )
+    finally:
+        job.cleanup()
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 async def _handle_video_message(cli: Optional[Client], message) -> None:
     if message.chat:
         _remember_alive_chat(message.chat.id)
@@ -1805,6 +1972,7 @@ async def _handle_video_message(cli: Optional[Client], message) -> None:
                     label=label,
                     pl_job=job,
                     playlist_url=item.url,
+                    sequential=False,
                 )
                 return
 
@@ -1813,13 +1981,10 @@ async def _handle_video_message(cli: Optional[Client], message) -> None:
             if len(PENDING_PLAYLISTS) >= 500:
                 PENDING_PLAYLISTS.pop(next(iter(PENDING_PLAYLISTS)))
             PENDING_PLAYLISTS[pl_key] = (pl_info, item.range_str, item.url)
-            range_label = item.range_str or f"1-{len(pl_info.entries)}"
             await _safe_edit(
                 status_msg,
-                f"{_format_job_context(pl_info.title, item.url, icon='📑')}\n"
-                f"🎯 Range: `{range_label}` · Found `{len(pl_info.entries)}` videos\n\n"
-                "Choose quality & format for all selected videos:",
-                reply_markup=build_playlist_keyboard(pl_key),
+                build_playlist_mode_text(pl_info, item.range_str, item.url),
+                reply_markup=build_playlist_mode_keyboard(pl_key),
                 retry_on_flood=True,
             )
             return
@@ -1841,52 +2006,7 @@ async def _handle_video_message(cli: Optional[Client], message) -> None:
             )
             return
 
-        work_dir = _make_work_dir("yt_info")
-        try:
-            formats_info = await asyncio.to_thread(
-                inspect_video_formats,
-                item.url,
-                work_dir,
-                job.cancel_thread,
-            )
-            if job.is_cancelled():
-                await _safe_edit(
-                    status_msg,
-                    _format_cancel_notice("🛑 **Cancelled**", url=item.url),
-                    retry_on_flood=True,
-                )
-                return
-            keyboard = build_dynamic_keyboard(formats_info)
-            dur_str = format_duration(formats_info.duration)
-            await _safe_edit(
-                status_msg,
-                f"{_format_job_context(formats_info.title, item.url, icon='🎬')}\n"
-                f"⏱ Duration: `{dur_str}`\n\n"
-                "Choose quality & format:",
-                reply_markup=keyboard,
-                retry_on_flood=True,
-            )
-        except JobCancelledError:
-            await _safe_edit(
-                status_msg,
-                _format_cancel_notice("🛑 **Cancelled**", url=item.url),
-                retry_on_flood=True,
-            )
-        except Exception as exc:
-            if job.is_cancelled():
-                await _safe_edit(
-                    status_msg,
-                    _format_cancel_notice("🛑 **Cancelled**", url=item.url),
-                    retry_on_flood=True,
-                )
-                return
-            err = str(exc)
-            if len(err) > 700:
-                err = err[:700] + "..."
-            await _safe_edit(status_msg, f"❌ **Failed to fetch video formats:**\n`{err}`", retry_on_flood=True)
-        finally:
-            job.cleanup()
-            shutil.rmtree(work_dir, ignore_errors=True)
+        await _inspect_and_present_video(item.url, status_msg, job)
 
     async def _run_batch() -> None:
         prepared: list[tuple[BatchItem, Optional[Message], JobControl, int]] = []
@@ -1971,6 +2091,91 @@ async def _handle_dismiss_menu(cli: Optional[Client], callback_query) -> None:
     )
 
 
+async def _handle_playlist_mode_action(cli: Optional[Client], callback_query) -> None:
+    """Handle playlist 2-option menu: All One-by-One vs paginated Pick Single Video."""
+    parts = (callback_query.data or "").split("|", 3)
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "noop":
+        await callback_query.answer()
+        return
+    pl_key = parts[2] if len(parts) > 2 else ""
+    saved = PENDING_PLAYLISTS.get(pl_key)
+    if not saved:
+        await callback_query.answer("Playlist session expired. Please resend the link.", show_alert=True)
+        return
+
+    pl_info, range_str, pl_url = saved
+    if action == "menu":
+        await callback_query.answer()
+        await _safe_edit(
+            callback_query.message,
+            build_playlist_mode_text(pl_info, range_str, pl_url),
+            reply_markup=build_playlist_mode_keyboard(pl_key),
+            retry_on_flood=True,
+        )
+        return
+
+    if action == "all":
+        range_label = range_str or f"1-{len(pl_info.entries)}"
+        await callback_query.answer("Choose quality for sequential download...")
+        await _safe_edit(
+            callback_query.message,
+            f"{_format_job_context(pl_info.title, pl_url, icon='📑')}\n"
+            f"🎯 Range: `{range_label}` · Total: `{len(pl_info.entries)}` videos\n"
+            "📋 Mode: `One by One` (sequential download & upload)\n\n"
+            "Choose quality & format for all selected videos:",
+            reply_markup=build_playlist_keyboard(pl_key, include_back=True),
+            retry_on_flood=True,
+        )
+        return
+
+    if action == "pick":
+        page = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
+        await callback_query.answer()
+        text, kb = build_playlist_picker_view(pl_key, pl_info, range_str, pl_url, page=page)
+        await _safe_edit(callback_query.message, text, reply_markup=kb, retry_on_flood=True)
+
+
+async def _handle_playlist_video_pick(cli: Optional[Client], callback_query) -> None:
+    """Inspect formats/qualities when the user picks one video from a playlist."""
+    parts = (callback_query.data or "").split("|", 3)
+    if len(parts) < 3 or not parts[2].isdigit():
+        await callback_query.answer("Invalid video selection.", show_alert=True)
+        return
+
+    pl_key = parts[1]
+    abs_idx = int(parts[2])
+    page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+    saved = PENDING_PLAYLISTS.get(pl_key)
+    if not saved:
+        await callback_query.answer("Playlist session expired. Please resend the link.", show_alert=True)
+        return
+
+    pl_info, _, _ = saved
+    if not (0 <= abs_idx < len(pl_info.entries)):
+        await callback_query.answer("Video index out of range.", show_alert=True)
+        return
+
+    entry = pl_info.entries[abs_idx]
+    job = JobControl.create(target_url=entry.url, target_title=entry.title)
+    await callback_query.answer("Checking available qualities...")
+    await _safe_edit(
+        callback_query.message,
+        f"🔍 **Checking all available qualities & formats...**\n"
+        f"{_format_job_context(entry.title, entry.url, icon='🎬')}",
+        reply_markup=_build_cancel_markup(job),
+        retry_on_flood=True,
+    )
+    _spawn_task(
+        _inspect_and_present_video(
+            entry.url,
+            callback_query.message,
+            job,
+            back_callback=f"plm|pick|{pl_key}|{page}",
+        )
+    )
+
+
 async def _handle_playlist_quality_selected(cli: Optional[Client], callback_query) -> None:
     parts = (callback_query.data or "").split("|", 3)
     if len(parts) != 4:
@@ -1987,7 +2192,7 @@ async def _handle_playlist_quality_selected(cli: Optional[Client], callback_quer
     res_name = _human_res_label(int(quality)) if str(quality).isdigit() else "MP3 Audio"
     label = "MP3 Audio" if mode == "mp3" else f"{res_name} {'WEBM' if mode == 'webm' else 'MP4'}"
     pl_job = JobControl.create(target_url=pl_url, target_title=pl_info.title)
-    await callback_query.answer(f"Starting playlist ({label})...")
+    await callback_query.answer(f"Starting one-by-one ({label})...")
     _spawn_task(
         execute_playlist_download(
             cli,
@@ -2000,6 +2205,7 @@ async def _handle_playlist_quality_selected(cli: Optional[Client], callback_quer
             label=label,
             pl_job=pl_job,
             playlist_url=pl_url,
+            sequential=True,
         )
     )
 
@@ -2086,6 +2292,10 @@ async def _dispatch_callback(cli: Optional[Client], callback_query) -> None:
         await _handle_cancel_job(cli, callback_query)
     elif data.startswith("dismiss|"):
         await _handle_dismiss_menu(cli, callback_query)
+    elif data.startswith("plm|"):
+        await _handle_playlist_mode_action(cli, callback_query)
+    elif data.startswith("plv|"):
+        await _handle_playlist_video_pick(cli, callback_query)
     elif data.startswith("pl|"):
         await _handle_playlist_quality_selected(cli, callback_query)
     elif data.startswith("dl|"):
@@ -2166,6 +2376,14 @@ def _create_bot_client(session_string: Optional[str] = None) -> Client:
     @client.on_callback_query(filters.regex(r"^dismiss\|"))
     async def on_dismiss_menu(cli: Client, callback_query: CallbackQuery) -> None:
         await _handle_dismiss_menu(cli, callback_query)
+
+    @client.on_callback_query(filters.regex(r"^plm\|"))
+    async def on_playlist_mode_action(cli: Client, callback_query: CallbackQuery) -> None:
+        await _handle_playlist_mode_action(cli, callback_query)
+
+    @client.on_callback_query(filters.regex(r"^plv\|"))
+    async def on_playlist_video_pick(cli: Client, callback_query: CallbackQuery) -> None:
+        await _handle_playlist_video_pick(cli, callback_query)
 
     @client.on_callback_query(filters.regex(r"^pl\|"))
     async def on_playlist_quality_selected(cli: Client, callback_query: CallbackQuery) -> None:
