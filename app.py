@@ -45,12 +45,16 @@ from downloader import (
     PlaylistInfo,
     VideoFormatsInfo,
     canonical_playlist_url,
+    clear_runtime_cookies,
     download_media,
     extract_playlist_id,
     extract_video_id,
     get_cookie_source_label,
     inspect_playlist_entries,
     inspect_video_formats,
+    is_valid_netscape_cookies,
+    save_runtime_cookies,
+    set_runtime_cookie_path,
 )
 
 load_dotenv()
@@ -97,6 +101,8 @@ bot_start_task: Optional[asyncio.Task] = None
 _alive_notify_lock = asyncio.Lock()
 _last_alive_notify_at: float = 0.0
 ALIVE_CHATS_FILE = os.path.join(WORK_ROOT, "alive_chats.json")
+RUNTIME_COOKIES_FILE = os.path.join(WORK_ROOT, "cookies_override.txt")
+set_runtime_cookie_path(RUNTIME_COOKIES_FILE)
 _http_client: Optional[httpx.AsyncClient] = None
 _http_client_loop: Optional[asyncio.AbstractEventLoop] = None
 _pending_drain_done = asyncio.Event()
@@ -1267,6 +1273,60 @@ async def _warm_mtproto_peer(client: Optional[Client], chat_id: int) -> bool:
     return False
 
 
+async def _fetch_worker_cookies() -> Optional[str]:
+    """Load persisted yt-dlp cookie.txt override from Cloudflare D1 when running in webhook mode."""
+    if not _is_webhook_mode():
+        return None
+    try:
+        resp = await _get_http_client().get(
+            f"{WAKE_WORKER_URL}/internal/config/{WORKER_BOT_SLUG}/cookies",
+            headers=_worker_headers(),
+            timeout=10.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        val = str(data.get("value") or "").strip() if isinstance(data, dict) else ""
+        if val and is_valid_netscape_cookies(val):
+            return save_runtime_cookies(val)
+    except Exception as exc:
+        print(f"Worker cookies fetch failed: {exc}")
+    return None
+
+
+async def _push_worker_cookies(cookie_text: str) -> bool:
+    """Persist updated Netscape cookie.txt into Cloudflare D1 across container sleeps/rebuilds."""
+    if not _is_webhook_mode():
+        return False
+    try:
+        resp = await _get_http_client().post(
+            f"{WAKE_WORKER_URL}/internal/config/{WORKER_BOT_SLUG}/cookies",
+            headers=_worker_headers(),
+            json={"value": cookie_text},
+            timeout=10.0,
+        )
+        return resp.status_code == 200
+    except Exception as exc:
+        print(f"Worker cookies save failed: {exc}")
+        return False
+
+
+async def _delete_worker_cookies() -> bool:
+    """Remove runtime cookie override from Cloudflare D1 so host env cookies take effect."""
+    if not _is_webhook_mode():
+        return False
+    try:
+        resp = await _get_http_client().delete(
+            f"{WAKE_WORKER_URL}/internal/config/{WORKER_BOT_SLUG}/cookies",
+            headers=_worker_headers(),
+            timeout=10.0,
+        )
+        return resp.status_code == 200
+    except Exception as exc:
+        print(f"Worker cookies delete failed: {exc}")
+        return False
+
+
 async def _edit_wake_notices_alive(notices: list[dict], fallback_count: int) -> list[int]:
     """Update Worker's 'Starting bot...' offline placeholder messages to 'Bot is Alive & Ready!'."""
     edited_chats: list[int] = []
@@ -1949,7 +2009,11 @@ async def _handle_help_cmd(cli: Optional[Client], message) -> None:
         "  <code>https://youtube.com/playlist?list=ID 41-60</code>\n"
         "  <code>https://youtube.com/playlist?list=ID from 41 to 60 -q 1080p webm</code>\n"
         "  <code>https://youtube.com/playlist?list=ID -list</code>\n\n"
-        "<b>5️⃣ Controls &amp; Commands</b>\n"
+        "<b>5️⃣ Live Cookie Updates</b>\n"
+        "• Send a fresh Netscape <code>cookie.txt</code> file directly in chat (owner-only via <code>OWNER_CHAT_ID</code>) to apply immediately &amp; persist across restarts\n"
+        "• /cookies — check active cookie status &amp; instructions\n"
+        "• /clearcookies — remove uploaded cookies and revert to host env\n\n"
+        "<b>6️⃣ Controls &amp; Commands</b>\n"
         "• Tap <code>❌ Cancel Video</code> or <code>🛑 Cancel Playlist</code> anytime to stop &amp; clean files\n"
         "• /info — Cookies, storage, limits &amp; system info\n"
         "• /queue (or /status) — Live active downloads &amp; uploads\n"
@@ -1957,6 +2021,146 @@ async def _handle_help_cmd(cli: Optional[Client], message) -> None:
         "• /notify <code>on</code> | <code>off</code> — Toggle wake-up alive alerts"
     )
     await _safe_reply(message, guide_html, parse_mode=enums.ParseMode.HTML)
+
+
+def _can_manage_cookies(message) -> tuple[bool, str]:
+    """Verify sender matches configured OWNER_CHAT_ID / ADMIN_ID before updating cookies."""
+    owner_ids = _parse_env_chat_ids()
+    if not owner_ids:
+        return (
+            False,
+            "⚠️ <b>Owner verification required:</b> Set <code>OWNER_CHAT_ID</code> in host environment "
+            "variables to allow Telegram <code>cookie.txt</code> uploads.",
+        )
+    uid = getattr(getattr(message, "from_user", None), "id", None)
+    cid = getattr(getattr(message, "chat", None), "id", None)
+    if (uid is not None and int(uid) in owner_ids) or (cid is not None and int(cid) in owner_ids):
+        return True, ""
+    return (
+        False,
+        "⛔ Only the configured bot owner (<code>OWNER_CHAT_ID</code>) can view or update yt-dlp cookies.",
+    )
+
+
+def _count_cookie_rows(cookie_text: str) -> tuple[int, int]:
+    """Count total Netscape rows and YouTube/Google rows without exposing secret values."""
+    total_rows = 0
+    yt_rows = 0
+    for raw_line in (cookie_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) >= 7:
+            total_rows += 1
+            dom = fields[0].lower()
+            if "youtube." in dom or "google." in dom:
+                yt_rows += 1
+    return total_rows, yt_rows
+
+
+async def _handle_cookies_cmd(cli: Optional[Client], message) -> None:
+    """Show active cookie source & explain live Telegram cookie.txt upload."""
+    allowed, err_html = _can_manage_cookies(message)
+    if not allowed:
+        await _safe_reply(message, err_html, parse_mode=enums.ParseMode.HTML)
+        return
+    src = get_cookie_source_label()
+    persist_note = "Cloudflare D1 + Live <code>/app/work</code>" if _is_webhook_mode() else "Live runtime storage"
+    await _safe_reply(
+        message,
+        "🍪 <b>YouTube Cookie Settings</b>\n\n"
+        f"• <b>Active Source:</b> <code>{html.escape(src)}</code>\n"
+        f"• <b>Storage Mode:</b> {persist_note}\n\n"
+        "<b>How to update live (no restart needed):</b>\n"
+        "1. Export YouTube cookies in <b>Netscape format</b> (<code>cookie.txt</code>)\n"
+        "2. Send that <code>.txt</code> file directly here in chat\n"
+        "3. Use /clearcookies anytime to revert back to host <code>YT_COOKIES_GZ_B64</code>.",
+        parse_mode=enums.ParseMode.HTML,
+    )
+
+
+async def _handle_clearcookies_cmd(cli: Optional[Client], message) -> None:
+    """Clear uploaded Telegram/D1 cookie override so host env cookies take effect."""
+    allowed, err_html = _can_manage_cookies(message)
+    if not allowed:
+        await _safe_reply(message, err_html, parse_mode=enums.ParseMode.HTML)
+        return
+    removed_local = clear_runtime_cookies()
+    removed_d1 = await _delete_worker_cookies()
+    fallback_src = get_cookie_source_label()
+    await _safe_reply(
+        message,
+        "🧹 <b>Uploaded cookie override cleared!</b>\n"
+        f"• Removed local file: <code>{'yes' if removed_local else 'none'}</code>"
+        + (f" · D1 cleared: <code>{'yes' if removed_d1 else 'no'}</code>" if _is_webhook_mode() else "")
+        + f"\n• <b>Active Cookie Source Now:</b> <code>{html.escape(fallback_src)}</code>",
+        parse_mode=enums.ParseMode.HTML,
+    )
+
+
+async def _handle_document_message(cli: Optional[Client], message) -> None:
+    """Accept owner-uploaded Netscape cookie.txt files cleanly in both Webhook & MTProto modes."""
+    doc = getattr(message, "document", None)
+    if doc is None:
+        return
+    allowed, err_html = _can_manage_cookies(message)
+    if not allowed:
+        await _safe_reply(message, err_html, parse_mode=enums.ParseMode.HTML)
+        return
+
+    filename = str(getattr(doc, "file_name", None) or "").lower()
+    mime = str(getattr(doc, "mime_type", None) or "").lower()
+    file_size = int(getattr(doc, "file_size", 0) or 0)
+    if file_size > 2 * 1024 * 1024:
+        await _safe_reply(
+            message,
+            "❌ <b>File too large:</b> Netscape <code>cookie.txt</code> should be under 2 MB.",
+            parse_mode=enums.ParseMode.HTML,
+        )
+        return
+    if filename and not (filename.endswith(".txt") or "cookie" in filename or mime.startswith("text/")):
+        await _safe_reply(
+            message,
+            "⚠️ Send a Netscape <code>.txt</code> file (like <code>cookie.txt</code>) to update yt-dlp cookies.",
+            parse_mode=enums.ParseMode.HTML,
+        )
+        return
+
+    work_dir = _make_work_dir("yt_ck")
+    try:
+        dest = os.path.join(work_dir, os.path.basename(filename or "cookie.txt"))
+        downloaded = await message.download(file_name=dest)
+        if not downloaded or not os.path.isfile(downloaded):
+            raise RuntimeError("Failed to download document from Telegram.")
+        with open(downloaded, "r", encoding="utf-8", errors="replace") as fh:
+            raw_content = fh.read()
+        normalized = save_runtime_cookies(raw_content)
+        synced_d1 = await _push_worker_cookies(normalized)
+        total_rows, yt_rows = _count_cookie_rows(normalized)
+        persist_msg = (
+            "✅ Synced to Cloudflare D1 (persists across sleep &amp; rebuilds)"
+            if synced_d1
+            else ("⚠️ Local apply only (D1 sync skipped)" if _is_webhook_mode() else "💾 Applied live in local runtime storage")
+        )
+        await _safe_reply(
+            message,
+            "✅ <b>yt-dlp cookies updated live!</b>\n\n"
+            f"• <b>Active Source:</b> <code>{html.escape(get_cookie_source_label())}</code>\n"
+            f"• <b>Cookie Entries:</b> <code>{total_rows}</code> total (<code>{yt_rows}</code> YouTube/Google)\n"
+            f"• <b>Persistence:</b> {persist_msg}\n\n"
+            "Applies immediately to your next download — no restart needed!",
+            parse_mode=enums.ParseMode.HTML,
+        )
+    except Exception as exc:
+        await _safe_reply(
+            message,
+            f"❌ <b>Cookie update failed:</b> <code>{html.escape(str(exc)[:400])}</code>\n\n"
+            "Make sure you export valid tab-separated <b>Netscape HTTP Cookie File</b> format (<code>cookie.txt</code>).",
+            parse_mode=enums.ParseMode.HTML,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 async def _handle_info_cmd(cli: Optional[Client], message) -> None:
@@ -1977,7 +2181,7 @@ async def _handle_info_cmd(cli: Optional[Client], message) -> None:
         f"• <b>Currently Active:</b> <code>{active_dl}</code> downloading · <code>{active_ul}</code> uploading · <code>{len(ACTIVE_JOBS)}</code> jobs\n"
         f"• <b>Max Telegram Upload:</b> <code>{max_mb} MB</code> (Streamable MP4 / MP3 with Thumbnail)\n"
         f"• <b>Disk Free:</b> <code>{free_mb:,} MB</code> (<code>{html.escape(WORK_ROOT)}</code>)\n\n"
-        "Need commands &amp; examples? Send /help",
+        "Send a fresh Netscape <code>cookie.txt</code> anytime (see /cookies) · Commands: /help",
         parse_mode=enums.ParseMode.HTML,
     )
 
@@ -2685,6 +2889,9 @@ async def _dispatch_message(cli: Optional[Client], message) -> None:
     _record_known_username(message)
     if getattr(message, "chat", None):
         _remember_alive_chat(message.chat.id)
+    if getattr(message, "document", None) is not None:
+        await _handle_document_message(cli, message)
+        return
     text = (getattr(message, "text", None) or "").strip()
     if not text:
         return
@@ -2698,6 +2905,12 @@ async def _dispatch_message(cli: Optional[Client], message) -> None:
             return
         if cmd == "info":
             await _handle_info_cmd(cli, message)
+            return
+        if cmd in ("cookies", "cookie", "setcookies"):
+            await _handle_cookies_cmd(cli, message)
+            return
+        if cmd == "clearcookies":
+            await _handle_clearcookies_cmd(cli, message)
             return
         if cmd in ("alive", "ping"):
             await _handle_alive_cmd(cli, message)
@@ -2793,6 +3006,18 @@ def _create_bot_client(session_string: Optional[str] = None) -> Client:
     async def info_cmd(cli: Client, message: Message) -> None:
         await _handle_info_cmd(cli, message)
 
+    @client.on_message(filters.command(["cookies", "cookie", "setcookies"]))
+    async def cookies_cmd(cli: Client, message: Message) -> None:
+        await _handle_cookies_cmd(cli, message)
+
+    @client.on_message(filters.command("clearcookies"))
+    async def clearcookies_cmd(cli: Client, message: Message) -> None:
+        await _handle_clearcookies_cmd(cli, message)
+
+    @client.on_message(filters.document)
+    async def document_handler(cli: Client, message: Message) -> None:
+        await _handle_document_message(cli, message)
+
     @client.on_message(filters.command(["alive", "ping"]))
     async def alive_cmd(cli: Client, message: Message) -> None:
         await _handle_alive_cmd(cli, message)
@@ -2848,6 +3073,8 @@ async def _sync_bot_commands() -> None:
         {"command": "start", "description": "Welcome & quick overview"},
         {"command": "help", "description": "Complete usage guide & examples"},
         {"command": "info", "description": "Bot info, cookies, disk & limits"},
+        {"command": "cookies", "description": "Update live YouTube cookies"},
+        {"command": "clearcookies", "description": "Reset uploaded cookie override"},
         {"command": "queue", "description": "Live download/upload pipeline status"},
         {"command": "alive", "description": "Check if bot is awake & ready"},
         {"command": "notify", "description": "Toggle wake-up alive alerts (on/off)"},
@@ -2883,6 +3110,8 @@ async def _start_bot_with_retry() -> None:
                 if webhook_mode and saved_peers:
                     restored = await _restore_peers_from_session(bot, saved_peers)
                     print(f"Restored {restored} cached MTProto peer(s) from D1.")
+                if webhook_mode:
+                    await _fetch_worker_cookies()
                 print(
                     f"Telegram bot started successfully! "
                     f"(webhook={webhook_mode}, cookies={get_cookie_source_label()})"
@@ -2898,6 +3127,8 @@ async def _start_bot_with_retry() -> None:
                 else:
                     _pending_drain_done.set()
                     await _notify_alive_once(reason="awake")
+            elif not _pending_drain_done.is_set():
+                _pending_drain_done.set()
             return
         except FloodWait as fw:
             wait_seconds = int(getattr(fw, "value", 15)) + 1

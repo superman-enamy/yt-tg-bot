@@ -19,6 +19,8 @@ import httpx
 import yt_dlp
 
 DEFAULT_LOCAL_COOKIE_PATH = "/storage/emulated/0/Download/cookie.txt"
+_RUNTIME_COOKIE_PATH: Optional[str] = None
+_COOKIE_LOCK = threading.Lock()
 FFMPEG_LOCK = threading.Lock()
 EXTRACT_LOCK = threading.Lock()
 
@@ -139,8 +141,71 @@ def canonical_playlist_url(playlist_id: str) -> str:
     return f"https://www.youtube.com/playlist?list={playlist_id}"
 
 
+def set_runtime_cookie_path(path: Optional[str]) -> None:
+    """Configure the persistent runtime cookie file written by live Telegram updates."""
+    global _RUNTIME_COOKIE_PATH
+    with _COOKIE_LOCK:
+        _RUNTIME_COOKIE_PATH = os.path.abspath(path) if path else None
+
+
+def is_valid_netscape_cookies(content: str) -> bool:
+    """Return True if text contains at least one valid 7-column Netscape cookie entry."""
+    for raw_line in (content or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) >= 7 and fields[1].upper() in ("TRUE", "FALSE"):
+            return True
+    return False
+
+
+def save_runtime_cookies(cookie_text: str) -> str:
+    """Atomically save validated Netscape cookies to the configured runtime cookie path."""
+    with _COOKIE_LOCK:
+        target = _RUNTIME_COOKIE_PATH
+    if not target:
+        raise RuntimeError("Runtime cookie path is not configured.")
+    normalized = (cookie_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not is_valid_netscape_cookies(normalized):
+        raise ValueError("Invalid Netscape cookie.txt format (expected tab-separated Netscape cookie rows).")
+    if not normalized.startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File")):
+        normalized = "# Netscape HTTP Cookie File\n" + normalized
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    tmp_path = f"{target}.tmp.{threading.get_ident()}"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(normalized + "\n")
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp_path, target)
+    return normalized
+
+
+def clear_runtime_cookies() -> bool:
+    """Remove any runtime Telegram/D1 cookie override so host env/local cookies take effect."""
+    with _COOKIE_LOCK:
+        target = _RUNTIME_COOKIE_PATH
+    if not target:
+        return False
+    removed = False
+    if os.path.isfile(target):
+        os.remove(target)
+        removed = True
+    return removed
+
+
 def _read_cookie_text() -> tuple[str, Optional[str]]:
-    """Resolve cookie content from env vars or local files without returning secrets on error."""
+    """Resolve cookie content from runtime Telegram/D1 override, env vars, or local files."""
+    with _COOKIE_LOCK:
+        runtime_path = _RUNTIME_COOKIE_PATH
+    if runtime_path and os.path.isfile(runtime_path):
+        with open(runtime_path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read().strip()
+        if content:
+            return "telegram/d1", content
+
     env_file = os.environ.get("COOKIES_FILE", "").strip()
     if env_file and os.path.isfile(env_file):
         with open(env_file, "r", encoding="utf-8", errors="replace") as fh:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -10,6 +11,8 @@ from typing import Any, Optional
 
 import httpx
 from pyrogram.errors import FloodWait, MessageNotModified
+
+BOT_API_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 from pyrogram.parser.markdown import Markdown
 from pyrogram.raw import types as raw_types
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -153,6 +156,18 @@ async def build_bot_api_text_payload(
     return payload
 
 
+def _doc_namespace(raw_doc: Any) -> Optional[SimpleNamespace]:
+    if not isinstance(raw_doc, dict) or not raw_doc.get("file_id"):
+        return None
+    return SimpleNamespace(
+        file_id=str(raw_doc["file_id"]),
+        file_unique_id=str(raw_doc.get("file_unique_id") or ""),
+        file_name=raw_doc.get("file_name"),
+        mime_type=raw_doc.get("mime_type"),
+        file_size=int(raw_doc.get("file_size") or 0),
+    )
+
+
 class BotApiMessage:
     """Drop-in async subset of pyrogram.types.Message backed by Telegram Bot API JSON calls."""
 
@@ -168,6 +183,7 @@ class BotApiMessage:
         chat_username: Optional[str] = None,
         reply_markup: Optional[InlineKeyboardMarkup] = None,
         reply_to_message_id: Optional[int] = None,
+        document: Optional[SimpleNamespace] = None,
     ) -> None:
         self._bot_token = bot_token
         self._http_cli = http_cli
@@ -177,10 +193,12 @@ class BotApiMessage:
             if from_user_id is not None
             else None
         )
+        self.id = int(message_id)
         self.message_id = int(message_id)
         self.text = text
         self.reply_markup = reply_markup
         self._reply_to_message_id = reply_to_message_id
+        self.document = document
 
     @classmethod
     def from_raw(
@@ -201,7 +219,39 @@ class BotApiMessage:
             from_username=from_user.get("username"),
             chat_username=chat.get("username"),
             reply_markup=dict_to_pyrogram_markup(raw_msg.get("reply_markup")),
+            document=_doc_namespace(raw_msg.get("document")),
         )
+
+    async def download(self, file_name: str, progress: Any = None) -> str:
+        """Download a Bot API document (<=20MB, such as cookie.txt) to file_name."""
+        doc = self.document
+        if not doc or not getattr(doc, "file_id", None):
+            raise RuntimeError("No downloadable document metadata in message.")
+        if int(getattr(doc, "file_size", 0) or 0) > BOT_API_MAX_DOWNLOAD_BYTES:
+            raise RuntimeError("Document exceeds Telegram Bot API 20 MB getFile limit.")
+        info = await bot_api_call(self._http_cli, self._bot_token, "getFile", {"file_id": doc.file_id})
+        file_path = str((info.get("result") or {}).get("file_path") or "").strip()
+        if not file_path:
+            raise RuntimeError("Telegram Bot API getFile did not return a file_path.")
+        file_url = f"https://api.telegram.org/file/bot{self._bot_token}/{file_path.lstrip('/')}"
+        os.makedirs(os.path.dirname(os.path.abspath(file_name)), exist_ok=True)
+        total = int(getattr(doc, "file_size", 0) or (info.get("result") or {}).get("file_size") or 0)
+        downloaded = 0
+        async with self._http_cli.stream("GET", file_url, timeout=60.0) as resp:
+            resp.raise_for_status()
+            if total <= 0:
+                total = int(resp.headers.get("content-length") or 0)
+            with open(file_name, "wb") as out_fh:
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    out_fh.write(chunk)
+                    downloaded += len(chunk)
+                    if progress is not None:
+                        res = progress(downloaded, total)
+                        if inspect.isawaitable(res):
+                            await res
+        return file_name
 
     async def reply_text(
         self,
@@ -330,7 +380,9 @@ def parse_webhook_update(
     if not isinstance(update, dict):
         return None, None
     raw_msg = update.get("message") or update.get("edited_message")
-    if isinstance(raw_msg, dict) and (raw_msg.get("chat") or {}).get("id") and raw_msg.get("text"):
+    if isinstance(raw_msg, dict) and (raw_msg.get("chat") or {}).get("id") is not None and (
+        raw_msg.get("text") or raw_msg.get("caption") or raw_msg.get("document")
+    ):
         return "message", BotApiMessage.from_raw(raw_msg, bot_token, http_cli)
     raw_cb = update.get("callback_query")
     if isinstance(raw_cb, dict):

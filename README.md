@@ -26,6 +26,8 @@ FastAPI + Pyrogram Telegram bot powered by `yt-dlp[default]`, `ffmpeg`, and `den
 - `/start` — Welcome message and quick command shortcuts
 - `/help` — Full usage guide covering all flags (`-q`, batches, playlist All/Individual/Full List, ranges, cancel)
 - `/info` — Bot & system info (cookie source, delivery mode, parallel capacity, disk free, upload limit)
+- `/cookies` — Check active YouTube cookies & live update instructions
+- `/clearcookies` — Clear uploaded Telegram/D1 cookie override and revert to host env
 - `/queue` (or `/status`) — Live active downloads, uploads, and disk slot counts
 - `/alive` (or `/ping`) — Check if bot is awake & ready
 - `/notify on` / `/notify off` — Manage automatic wake-up alerts
@@ -130,8 +132,15 @@ Bot extracts items and lets you choose between:
 
 ---
 
-## Updating YouTube Cookies on Blitz
+## Updating YouTube Cookies Live (Telegram Chat) or via Blitz
 
+**Method 1 — Live in Telegram Chat (Instant, No Restart Needed):**
+Ensure `OWNER_CHAT_ID` is set in your host environment variables, then send your fresh Netscape **`cookie.txt`** file directly to the bot in Telegram:
+- Applied immediately to all subsequent downloads (`telegram/d1`) without restarting the container.
+- Automatically synced to **Cloudflare D1** (`/internal/config/yt/cookies`) so it persists across Blitz 30-minute sleeps and rebuilds.
+- Use `/cookies` to inspect active status or `/clearcookies` to revert back to `YT_COOKIES_GZ_B64`.
+
+**Method 2 — Blitz Environment Variable:**
 Never commit `cookie.txt` to GitHub. To refresh `YT_COOKIES_GZ_B64` from Termux:
 
 ```bash
