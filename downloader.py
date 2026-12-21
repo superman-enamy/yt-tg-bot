@@ -14,6 +14,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Optional
+from urllib.parse import unquote
 
 import httpx
 import yt_dlp
@@ -120,25 +121,60 @@ class DownloadResult:
     is_audio: bool
 
 
+_VIDEO_ID_RE = re.compile(
+    r"(?i:[?&]v=|^v=|youtu\.be\/|\/(?:shorts|live|embed|watch|v|e)\/)([0-9A-Za-z_-]{11})(?![0-9A-Za-z_-])"
+)
+
+
 def extract_video_id(text: str) -> Optional[str]:
-    """Extract an 11-character YouTube video ID from standard, Shorts, Live, or youtu.be URLs."""
+    """Extract an 11-character YouTube video ID from any YouTube or youtu.be URL."""
     if not text:
         return None
-    match = re.search(r"(?:v=|youtu\.be\/|\/(?:shorts|live|embed|v)\/)([0-9A-Za-z_-]{11})", text)
-    return match.group(1) if match else None
+    raw = text.strip()
+    match = _VIDEO_ID_RE.search(raw)
+    if match:
+        return match.group(1)
+    if "%" in raw:
+        decoded = unquote(raw)
+        if decoded != raw:
+            match = _VIDEO_ID_RE.search(decoded)
+            if match:
+                return match.group(1)
+    return None
 
 
 def extract_playlist_id(text: str) -> Optional[str]:
     """Extract a YouTube playlist ID from a URL's list=... query parameter."""
     if not text:
         return None
-    match = re.search(r"[?&]list=([0-9A-Za-z_-]+)", text)
+    match = re.search(r"(?i:[?&]list=)([0-9A-Za-z_-]+)", text)
     return match.group(1) if match else None
+
+
+def canonical_video_url(video_id: str) -> str:
+    """Build a canonical desktop YouTube watch URL (`https://www.youtube.com/watch?v=ID`)."""
+    return f"https://www.youtube.com/watch?v={video_id}"
 
 
 def canonical_playlist_url(playlist_id: str) -> str:
     """Build a canonical YouTube playlist URL from a playlist ID."""
     return f"https://www.youtube.com/playlist?list={playlist_id}"
+
+
+def normalize_youtube_url(url: str, *, allow_playlist: bool = False) -> str:
+    """Rewrite any YouTube URL variant to canonical watch (or playlist) URL before yt-dlp use."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    vid = extract_video_id(cleaned)
+    pid = extract_playlist_id(cleaned)
+    if allow_playlist and pid and ("/playlist" in cleaned.lower() or not vid):
+        return canonical_playlist_url(pid)
+    if vid:
+        return canonical_video_url(vid)
+    if pid:
+        return canonical_playlist_url(pid)
+    return cleaned
 
 
 def set_runtime_cookie_path(path: Optional[str]) -> None:
@@ -342,6 +378,7 @@ def inspect_video_formats(
 ) -> VideoFormatsInfo:
     """Extract all available MP4/WEBM resolutions and MP3 size estimate for a video."""
     _check_cancelled(cancel_event)
+    url = normalize_youtube_url(url)
     os.makedirs(work_dir, exist_ok=True)
     cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
     opts = _base_ydl_opts(cookie_path)
@@ -436,6 +473,7 @@ def inspect_playlist_entries(
 ) -> PlaylistInfo:
     """Extract flat entries for a playlist (optionally sliced by 1-based playlist_items like '41-60')."""
     _check_cancelled(cancel_event)
+    url = normalize_youtube_url(url, allow_playlist=True)
     os.makedirs(work_dir, exist_ok=True)
     cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))
     opts = _base_ydl_opts(cookie_path)
@@ -477,7 +515,7 @@ def inspect_playlist_entries(
             PlaylistEntry(
                 index=idx,
                 video_id=vid,
-                url=f"https://www.youtube.com/watch?v={vid}",
+                url=canonical_video_url(vid),
                 title=title,
             )
         )
@@ -689,6 +727,12 @@ def download_media(
 ) -> DownloadResult:
     """Download an exact format_id+mode or target resolution via yt-dlp using custom cookies."""
     _check_cancelled(cancel_event)
+    resolved_vid = (
+        video_id.strip()
+        if (video_id and re.fullmatch(r"[0-9A-Za-z_-]{11}", video_id.strip()))
+        else extract_video_id(url)
+    )
+    url = canonical_video_url(resolved_vid) if resolved_vid else normalize_youtube_url(url)
     os.makedirs(work_dir, exist_ok=True)
     is_audio = mode == "mp3" or quality == "mp3"
     cookie_path = materialize_cookie_file(os.path.join(work_dir, "cookie.txt"))

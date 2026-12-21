@@ -45,6 +45,7 @@ from downloader import (
     PlaylistInfo,
     VideoFormatsInfo,
     canonical_playlist_url,
+    canonical_video_url,
     clear_runtime_cookies,
     download_media,
     extract_playlist_id,
@@ -53,6 +54,7 @@ from downloader import (
     inspect_playlist_entries,
     inspect_video_formats,
     is_valid_netscape_cookies,
+    normalize_youtube_url,
     save_runtime_cookies,
     set_runtime_cookie_path,
 )
@@ -246,6 +248,7 @@ class BatchItem:
     spec: Optional[tuple[str, str, str]]
     range_str: Optional[str] = None
     list_only: bool = False
+    playlist_id: Optional[str] = None
 
 
 @dataclass
@@ -357,7 +360,7 @@ def _parse_quality_flag(text: str) -> tuple[Optional[tuple[str, str, str]], str]
 
 
 _YOUTUBE_URL_RE = re.compile(
-    r"(?:https?://)?(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)/\S+",
+    r"(?:https?://)?(?:(?:www|m|music|gaming)\.)?(?:youtube\.com|youtube-nocookie\.com|youtu\.be)/\S+",
     re.IGNORECASE,
 )
 _RANGE_FLAG_RE = re.compile(
@@ -391,13 +394,16 @@ def _parse_range_flag(text: str) -> tuple[Optional[str], str]:
 
 def _extract_youtube_token(line: str) -> tuple[Optional[str], str]:
     """Extract the first YouTube URL token (if any) and return (clean_url, remaining_text)."""
-    match = _YOUTUBE_URL_RE.search(line or "")
+    raw_line = line or ""
+    match = _YOUTUBE_URL_RE.search(raw_line)
     if not match:
-        return None, (line or "").strip()
-    token = match.group(0).rstrip(".,;:!?)\"'`")
+        return None, raw_line.strip()
+    token = match.group(0).rstrip(".,;:!?)\"'`>]")
     if not token.lower().startswith(("http://", "https://")):
         token = f"https://{token}"
-    remainder = re.sub(r"\s+", " ", line[: match.start()] + " " + line[match.end() :]).strip()
+    raw_before = raw_line[: match.start()]
+    before = raw_before[:-1] if raw_before and raw_before[-1] in "<(\"'`[" else raw_before
+    remainder = re.sub(r"\s+", " ", before + " " + raw_line[match.end() :]).strip()
     return token, remainder
 
 
@@ -445,17 +451,19 @@ def _parse_batch_requests(text: str) -> list[BatchItem]:
                     spec=spec,
                     range_str=range_str,
                     list_only=list_only,
+                    playlist_id=pid,
                 )
             )
         elif vid:
             raw_items.append(
                 BatchItem(
                     kind="video",
-                    url=url_token,
+                    url=canonical_video_url(vid),
                     item_id=vid,
                     spec=spec,
                     range_str=range_str,
                     list_only=list_only,
+                    playlist_id=pid,
                 )
             )
 
@@ -464,16 +472,17 @@ def _parse_batch_requests(text: str) -> list[BatchItem]:
         eff_spec = item.spec or default_spec
         eff_range = item.range_str or default_range
         eff_list = item.list_only or default_list
-        if item.kind == "video" and extract_playlist_id(item.url) and (eff_range or eff_list):
-            pid = extract_playlist_id(item.url) or item.item_id
+        eff_pid = item.playlist_id or extract_playlist_id(item.url)
+        if item.kind == "video" and eff_pid and (eff_range or eff_list):
             resolved.append(
                 BatchItem(
                     kind="playlist",
-                    url=canonical_playlist_url(pid),
-                    item_id=pid,
+                    url=canonical_playlist_url(eff_pid),
+                    item_id=eff_pid,
                     spec=eff_spec,
                     range_str=eff_range,
                     list_only=eff_list,
+                    playlist_id=eff_pid,
                 )
             )
         else:
@@ -485,6 +494,7 @@ def _parse_batch_requests(text: str) -> list[BatchItem]:
                     spec=eff_spec,
                     range_str=eff_range,
                     list_only=eff_list,
+                    playlist_id=eff_pid,
                 )
             )
     return resolved
@@ -1620,6 +1630,11 @@ async def execute_download(
     job: Optional[JobControl] = None,
 ) -> str:
     """Download media via yt-dlp on disk and upload it in parallel. Returns 'ok', 'cancelled', or 'failed'."""
+    url = (
+        canonical_video_url(video_id.strip())
+        if (video_id and re.fullmatch(r"[0-9A-Za-z_-]{11}", video_id.strip()))
+        else normalize_youtube_url(url)
+    )
     own_job = job is None
     if job is None:
         job = JobControl.create(target_url=url)
@@ -2233,6 +2248,7 @@ async def _inspect_and_present_video(
     back_callback: Optional[str] = None,
 ) -> None:
     """Inspect all available qualities/formats for a video and edit status_msg with the picker."""
+    url = normalize_youtube_url(url)
     work_dir = _make_work_dir("yt_info")
     try:
         formats_info = await asyncio.to_thread(
@@ -2592,7 +2608,7 @@ async def _handle_dismiss_menu(cli: Optional[Client], callback_query) -> None:
     title = ""
     url = ""
     if kind == "v" and len(parts) == 3 and parts[2]:
-        url = f"https://www.youtube.com/watch?v={parts[2]}"
+        url = canonical_video_url(parts[2])
         msg_text = callback_query.message.text or ""
         first_line = msg_text.splitlines()[0] if msg_text else ""
         if first_line.startswith("🎬 "):
@@ -2845,7 +2861,7 @@ async def _handle_quality_selected(cli: Optional[Client], callback_query) -> Non
         return
 
     _, video_id, format_id, mode = parts
-    url = f"https://www.youtube.com/watch?v={video_id}"
+    url = canonical_video_url(video_id)
     resolved_quality, label = _resolve_button_selection(
         getattr(callback_query.message, "reply_markup", None),
         callback_query.data or "",
@@ -2921,7 +2937,7 @@ async def _dispatch_message(cli: Optional[Client], message) -> None:
         if cmd in ("queue", "status"):
             await _handle_queue_cmd(cli, message)
             return
-    if re.search(r"(youtube\.com|youtu\.be)", text, re.IGNORECASE):
+    if _YOUTUBE_URL_RE.search(text):
         await _handle_video_message(cli, message)
 
 
@@ -3030,7 +3046,7 @@ def _create_bot_client(session_string: Optional[str] = None) -> Client:
     async def queue_cmd(cli: Client, message: Message) -> None:
         await _handle_queue_cmd(cli, message)
 
-    @client.on_message(filters.text & filters.regex(r"(youtube\.com|youtu\.be)"))
+    @client.on_message(filters.text & filters.regex(r"(?i)(youtube(?:-nocookie)?\.com|youtu\.be)"))
     async def process_video(cli: Client, message: Message) -> None:
         await _handle_video_message(cli, message)
 
